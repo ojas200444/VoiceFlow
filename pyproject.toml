@@ -1,0 +1,18 @@
+# Used by Vercel to deploy the web version. The backend's own deps live in backend/requirements.txt.
+[project]
+name = "voiceflow"
+version = "1.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165,<1",
+    "uvicorn[standard]>=0.56",
+    "python-multipart>=0.0.20",
+    "pydantic-settings>=2.16",
+    "google-genai>=3.8,<4",
+    "supabase>=2.34,<3",
+    "fastmcp>=4.2,<5",
+    "markdown-it-py>=3.0",
+]
+
+[tool.vercel]
+entrypoint = "index:app"

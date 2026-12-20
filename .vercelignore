@@ -1,0 +1,5 @@
+**/node_modules
+**/.venv
+**/__pycache__
+desktop_app/build
+desktop_app/dist

@@ -1,0 +1,299 @@
+"""Floating "listening" pill at the bottom-centre of the screen (Wispr Flow style).
+
+* listening  → live waveform bars + red recording dot
+* hands-free → same, with a pulsing ring around the dot
+* processing → bars ripple quietly + spinner
+* error      → turns red for a moment
+
+The pill never takes keyboard focus and ignores the mouse, so pasting still goes
+to the app you were typing in.  One renderer (Pillow) draws every frame; a thin
+native shim shows it — an NSPanel on macOS, a layered Tk window on Windows.
+"""
+from __future__ import annotations
+
+import io
+import math
+import platform
+import threading
+import time
+from collections import deque
+from typing import Callable
+
+from PIL import Image, ImageDraw
+
+W, H = 112, 36            # size in points
+BARS, BAR_W, BAR_GAP = 11, 2.6, 3.2
+MARGIN_BOTTOM = 14        # gap above the Dock / taskbar
+
+Snapshot = Callable[[], tuple[str, float]]   # returns (state, mic level 0..1)
+
+
+class PillRenderer:
+    def __init__(self, scale: float = 2.0):
+        self.s = scale
+        self.levels: deque[float] = deque([0.0] * BARS, maxlen=BARS)
+        self.smoothed = 0.0
+        self.t0 = time.monotonic()
+
+    def push_level(self, level: float) -> None:
+        # quick attack, slower release — feels like a real VU meter
+        a = 0.6 if level > self.smoothed else 0.25
+        self.smoothed += (level - self.smoothed) * a
+        self.levels.append(self.smoothed)
+
+    def render(self, state: str) -> Image.Image:
+        s, t = self.s, time.monotonic() - self.t0
+        img = Image.new("RGBA", (round(W * s), round(H * s)), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        bg = (176, 32, 38, 245) if state == "error" else (18, 18, 18, 240)
+        d.rounded_rectangle((0, 0, W * s - 1, H * s - 1), radius=H * s / 2, fill=bg,
+                            outline=(255, 255, 255, 46), width=max(1, round(s)))
+
+        # waveform bars
+        x0 = 15 * s
+        cy = H * s / 2
+        for i in range(BARS):
+            if state in ("listening", "handsfree"):
+                lvl = list(self.levels)[i]
+                # centre bars a little taller so it reads as a voice shape
+                shape = 0.55 + 0.45 * math.sin(math.pi * (i + 0.5) / BARS)
+                h = 3 + 19 * min(1.0, lvl * shape * 1.4)
+            elif state == "processing":
+                h = 3 + 3.5 * (0.5 + 0.5 * math.sin(t * 7 - i * 0.6))
+            else:
+                h = 3
+            x = x0 + i * (BAR_W + BAR_GAP) * s
+            d.rounded_rectangle((x, cy - h * s / 2, x + BAR_W * s, cy + h * s / 2),
+                                radius=BAR_W * s / 2, fill=(255, 255, 255, 235))
+
+        # right-hand indicator
+        cx = (W - 18) * s
+        if state in ("listening", "handsfree"):
+            pulse = 0.5 + 0.5 * math.sin(t * 5)
+            r = (3.4 + 0.6 * pulse) * s
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 69, 58, 255))
+            if state == "handsfree":
+                rr = (6.5 + 1.2 * pulse) * s
+                d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=(255, 69, 58, 150), width=round(1.2 * s))
+        elif state == "processing":
+            for k in range(8):  # rotating dot spinner
+                ang = 2 * math.pi * k / 8
+                fade = ((k - t * 10) % 8) / 8
+                r = 1.25 * s
+                px, py = cx + 5.6 * s * math.cos(ang), cy + 5.6 * s * math.sin(ang)
+                d.ellipse((px - r, py - r, px + r, py + r), fill=(255, 255, 255, int(60 + 195 * fade)))
+        elif state == "error":
+            d.rounded_rectangle((cx - 1.2 * s, cy - 6 * s, cx + 1.2 * s, cy + 2 * s), radius=1.2 * s, fill="white")
+            d.ellipse((cx - 1.4 * s, cy + 3.6 * s, cx + 1.4 * s, cy + 6.4 * s), fill="white")
+        return img
+
+
+class _Animator:
+    """Shared show/hide + fade logic; platforms only implement _show/_hide/_draw."""
+    FPS = 30
+
+    def __init__(self, snapshot: Snapshot, scale: float):
+        self.snapshot = snapshot
+        self.r = PillRenderer(scale)
+        self.alpha = 0.0
+        self.visible = False
+        self.last_state = "hidden"
+
+    def step(self) -> None:
+        state, level = self.snapshot()
+        target = 0.0 if state == "hidden" else 1.0
+        if state != "hidden":
+            self.last_state = state
+            if state in ("listening", "handsfree"):
+                self.r.push_level(level)
+            else:
+                self.r.push_level(0.0)
+        self.alpha += (target - self.alpha) * 0.35
+        if abs(self.alpha - target) < 0.02:
+            self.alpha = target
+        if self.alpha > 0 and not self.visible:
+            self._show()
+            self.visible = True
+        if self.visible:
+            self._draw(self.r.render(self.last_state), self.alpha)
+        if self.alpha == 0 and self.visible:
+            self._hide()
+            self.visible = False
+
+    def _show(self): ...
+    def _hide(self): ...
+    def _draw(self, img: Image.Image, alpha: float): ...
+
+
+# ---------------------------------------------------------------------- macOS
+class MacOverlay(_Animator):
+    """Call from the main thread before the run loop starts (i.e. before pystray's icon.run())."""
+
+    def __init__(self, snapshot: Snapshot):
+        import objc
+        from AppKit import (NSApplication, NSBackingStoreBuffered, NSColor, NSImageView, NSPanel,
+                            NSScreen, NSStatusWindowLevel, NSWindowCollectionBehaviorCanJoinAllSpaces,
+                            NSWindowCollectionBehaviorFullScreenAuxiliary, NSWindowCollectionBehaviorStationary,
+                            NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel)
+        from Foundation import NSMakeRect, NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
+
+        NSApplication.sharedApplication()
+        screen = NSScreen.mainScreen()
+        super().__init__(snapshot, float(screen.backingScaleFactor()) if screen else 2.0)
+        self.NSScreen = NSScreen
+
+        self.panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, W, H), NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
+            NSBackingStoreBuffered, False)
+        p = self.panel
+        p.setOpaque_(False)
+        p.setBackgroundColor_(NSColor.clearColor())
+        p.setHasShadow_(True)
+        p.setLevel_(NSStatusWindowLevel)
+        p.setIgnoresMouseEvents_(True)
+        p.setHidesOnDeactivate_(False)
+        p.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces
+                                 | NSWindowCollectionBehaviorFullScreenAuxiliary
+                                 | NSWindowCollectionBehaviorStationary)
+        self.view = NSImageView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
+        p.setContentView_(self.view)
+
+        animator = self
+
+        class VoiceFlowTicker(NSObject):
+            @objc.typedSelector(b"v@:@")
+            def tick_(self, _timer):
+                try:
+                    animator.step()
+                except Exception:  # noqa: BLE001 — never let drawing crash the helper
+                    pass
+
+        self._ticker = VoiceFlowTicker.alloc().init()
+        timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
+            1 / self.FPS, self._ticker, "tick:", None, True)
+        NSRunLoop.mainRunLoop().addTimer_forMode_(timer, NSRunLoopCommonModes)
+
+    def _position(self):
+        # the screen with the active window, just above the Dock
+        screen = self.NSScreen.mainScreen() or self.NSScreen.screens()[0]
+        vf = screen.visibleFrame()
+        x = vf.origin.x + (vf.size.width - W) / 2
+        y = vf.origin.y + MARGIN_BOTTOM
+        self.panel.setFrameOrigin_((x, y))
+
+    def _show(self):
+        self._position()
+        self.panel.orderFrontRegardless()
+
+    def _hide(self):
+        self.panel.orderOut_(None)
+
+    def _draw(self, img, alpha):
+        from AppKit import NSImage
+        from Foundation import NSData
+        buf = io.BytesIO()
+        img.save(buf, "PNG", compress_level=1)
+        data = buf.getvalue()
+        ns = NSImage.alloc().initWithData_(NSData.dataWithBytes_length_(data, len(data)))
+        ns.setSize_((W, H))
+        self.view.setImage_(ns)
+        self.panel.setAlphaValue_(alpha)
+
+
+# -------------------------------------------------------------------- Windows
+class WinOverlay(_Animator):
+    """Runs its own Tk loop on a background thread."""
+    KEY = (0, 0, 1)  # colour-key for transparency (pill is drawn on top of it)
+
+    def __init__(self, snapshot: Snapshot):
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+        except Exception:  # noqa: BLE001
+            dpi = 96
+        super().__init__(snapshot, dpi / 96)
+        self.ready = threading.Event()
+        threading.Thread(target=self._loop, daemon=True, name="overlay").start()
+        self.ready.wait(3)
+
+    def _loop(self):
+        import ctypes
+        import tkinter as tk
+
+        from PIL import ImageTk
+
+        self.ImageTk = ImageTk
+        u32 = ctypes.windll.user32
+        self.u32 = u32
+        root = tk.Tk()
+        self.root = root
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        key = "#%02x%02x%02x" % self.KEY
+        root.configure(bg=key)
+        root.attributes("-transparentcolor", key)
+        pw, ph = round(W * self.r.s), round(H * self.r.s)
+        self.label = tk.Label(root, bd=0, bg=key)
+        self.label.pack()
+        root.geometry(f"{pw}x{ph}+0+0")
+        root.update_idletasks()
+        self.hwnd = u32.GetParent(root.winfo_id())
+        GWL_EXSTYLE = -20
+        style = u32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+        # layered | click-through | no taskbar button | never activates | topmost
+        style |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8
+        u32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, style)
+        root.withdraw()
+        self.ready.set()
+
+        def tick():
+            try:
+                self.step()
+            except Exception:  # noqa: BLE001
+                pass
+            root.after(int(1000 / self.FPS), tick)
+
+        tick()
+        root.mainloop()
+
+    def _position(self):
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        self.u32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+        pw, ph = round(W * self.r.s), round(H * self.r.s)
+        x = rect.left + (rect.right - rect.left - pw) // 2
+        y = rect.bottom - ph - round(MARGIN_BOTTOM * self.r.s)
+        return x, y, pw, ph
+
+    def _show(self):
+        x, y, pw, ph = self._position()
+        self.root.geometry(f"{pw}x{ph}+{x}+{y}")
+        self.u32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+        # HWND_TOPMOST, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        self.u32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x10 | 0x1 | 0x2 | 0x40)
+
+    def _hide(self):
+        self.u32.ShowWindow(self.hwnd, 0)
+
+    def _draw(self, img, alpha):
+        flat = Image.new("RGBA", img.size, self.KEY + (255,))
+        flat.alpha_composite(img)
+        self._photo = self.ImageTk.PhotoImage(flat.convert("RGB"))
+        self.label.configure(image=self._photo)
+        self.root.attributes("-alpha", max(0.01, alpha))
+
+
+def create_overlay(snapshot: Snapshot):
+    """Returns an overlay for this OS, or None if it can't be created."""
+    system = platform.system()
+    if system == "Darwin":
+        return MacOverlay(snapshot)
+    if system == "Windows":
+        return WinOverlay(snapshot)
+    return None

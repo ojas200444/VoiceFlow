@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.env
+*.log
+public/
+desktop_app/build/
+desktop_app/dist/
+*.spec.bak
+desktop_app/assets/icon.iconset/
+desktop_app/assets/icon.icns
+build/
+dist/

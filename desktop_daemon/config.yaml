@@ -1,0 +1,24 @@
+# VoiceFlow desktop helper settings
+
+# Where your VoiceFlow backend runs, and your APP_ACCESS_TOKEN from backend/.env
+backend_url: http://localhost:8000
+access_token: paste-your-APP_ACCESS_TOKEN-here
+
+# Hotkey: a single key or a combo like "ctrl+shift+space".
+# Key names: fn (Mac only), alt_l (Left Option / Left Alt), alt_r (Right Option / Right Alt), ctrl_r, cmd_r, f13…f20, space, shift, alt, ctrl, cmd
+hotkey_mac: fn            # Fn / Globe key. Use alt_r for Right Option
+hotkey_windows: alt_r
+
+tap_to_toggle: true           # tap once to start, tap again to stop (Esc cancels). Holding also works.
+double_tap_hands_free: true   # only used when tap_to_toggle is false
+paste: true                   # false = only copy to clipboard
+restore_clipboard: true       # put back what was on your clipboard after pasting
+sounds: true
+max_seconds: 180
+keep_mic_open: false          # true = slightly faster start, but the mic indicator stays on
+
+# Optional: open this when you click "Open dashboard" in the tray menu
+dashboard_url: ""
+
+# Floating pill at the bottom of the screen while you dictate
+overlay: true

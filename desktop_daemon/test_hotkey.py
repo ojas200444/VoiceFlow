@@ -1,0 +1,77 @@
+"""Headless test of the hotkey state machine (stubs out OS-specific modules)."""
+import sys, time, types
+
+for name in ("sounddevice", "pyperclip", "pystray"):
+    sys.modules[name] = types.ModuleType(name)
+sys.modules["sounddevice"].InputStream = object
+pyn = types.ModuleType("pynput"); kbm = types.ModuleType("pynput.keyboard")
+class Key:
+    def __init__(self, name): self.name = name
+for n in ("alt", "alt_r", "alt_gr", "cmd", "ctrl", "shift", "space"):
+    setattr(Key, n, Key(n))
+class KeyCode:
+    def __init__(self, char=None, vk=None): self.char, self.vk = char, vk
+kbm.Key, kbm.KeyCode, kbm.Controller = Key, KeyCode, lambda: None
+pyn.keyboard = kbm; sys.modules["pynput"] = pyn; sys.modules["pynput.keyboard"] = kbm
+
+import listener as L
+L.active_window = lambda: ("WhatsApp", "Chat")
+L.chime = lambda *a: None
+
+class FakeRec:
+    def __init__(self, *a): self.started = 0; self.on = False
+    def start(self): self.on = True; self.started = time.monotonic()
+    def stop(self): self.on = False; return b"wav", 1.0
+    level = 0.0
+L.Recorder = FakeRec
+
+cfg = dict(L.DEFAULTS, access_token="x", hotkey_mac="alt_r", hotkey_windows="alt_r", tap_to_toggle=False)
+app = L.App(cfg); sent = []
+app._finish = lambda: (sent.append(app.state), app.rec.stop(), app._reset())
+
+def tap(hold=0.05, key=Key.alt_r):
+    app.on_press(key); time.sleep(hold); app.on_release(key)
+
+# 1. hold to talk
+tap(0.4); assert sent == ["holding"], sent
+# 2. single short tap = nothing
+sent.clear(); tap(); time.sleep(0.6); assert sent == [] and app.state == "idle"
+# 3. double tap -> hands-free, then tap to finish
+tap(); tap(); assert app.state == "hands_free", app.state
+time.sleep(0.3); app.on_press(Key.alt_r); assert sent == ["hands_free"], sent; app.on_release(Key.alt_r)
+# 4. Right-Option + e (accent) cancels
+sent.clear(); time.sleep(0.6)
+app.on_press(Key.alt_r); app.on_press(KeyCode("e")); app.on_release(KeyCode("e")); time.sleep(0.4); app.on_release(Key.alt_r)
+assert sent == [] and app.state == "idle"
+# 5. AltGr is treated as Right Alt
+tap(0.4, Key.alt_gr); assert sent == ["holding"]
+# 6. combos
+assert L.matches({"ctrl_l", "shift", "space"}, L.parse_hotkey("ctrl+shift+space"))
+assert not L.matches({"ctrl_l", "space"}, L.parse_hotkey("ctrl+shift+space"))
+# 7. Fn as hotkey (delivered via mac_intercept -> _key_down/_key_up)
+app2 = L.App(dict(cfg, hotkey_mac="fn", hotkey_windows="fn")); sent2 = []
+app2._finish = lambda: (sent2.append(app2.state), app2.rec.stop(), app2._reset())
+app2._key_down("fn"); assert app2.overlay_snapshot()[0] == "listening"
+time.sleep(0.4); app2._key_up("vk63"); app2._key_up("fn"); assert sent2 == ["holding"], sent2
+assert app2.overlay_snapshot()[0] == "hidden"
+app2.state = "busy"; assert app2.overlay_snapshot()[0] == "processing"
+app2.error_until = time.monotonic() + 1; assert app2.overlay_snapshot()[0] == "error"
+# 8. Left Option only (macOS reports it as plain "alt")
+app3 = L.App(dict(cfg, hotkey_mac="alt_l", hotkey_windows="alt_l")); sent3 = []
+app3._finish = lambda: (sent3.append(app3.state), app3.rec.stop(), app3._reset())
+app3.on_press(Key.alt); time.sleep(0.4); app3.on_release(Key.alt); assert sent3 == ["holding"], sent3
+app3.on_press(Key.alt_r); time.sleep(0.4); app3.on_release(Key.alt_r); assert sent3 == ["holding"], "right option must not trigger"
+# Cmd held first, then Option (e.g. Cmd+Option+Esc) must not start dictation
+app3.on_press(Key.cmd); app3.on_press(Key.alt); assert app3.state == "idle"; app3.on_release(Key.alt); app3.on_release(Key.cmd)
+# 9. Tap-to-toggle with Control: tap starts, tap finishes, Esc cancels
+app4 = L.App(dict(cfg, hotkey_mac="ctrl", hotkey_windows="ctrl", tap_to_toggle=True)); sent4 = []
+app4._finish = lambda: (sent4.append(app4.state), app4.rec.stop(), app4._reset())
+app4.on_press(Key.ctrl); app4.on_release(Key.ctrl)
+assert app4.state == "hands_free" and app4.overlay_snapshot()[0] == "handsfree"
+time.sleep(0.2); app4.on_press(Key.ctrl); assert sent4 == ["hands_free"], sent4; app4.on_release(Key.ctrl)
+app4.on_press(Key.ctrl); app4.on_release(Key.ctrl); assert app4.state == "hands_free"
+app4._key_down("esc"); app4._key_up("esc"); assert app4.state == "idle" and sent4 == ["hands_free"]
+app4.on_press(Key.ctrl); time.sleep(0.4); app4.on_release(Key.ctrl); assert sent4 == ["hands_free", "holding"]  # hold still works
+app4.on_press(Key.ctrl); app4.on_press(KeyCode("c")); app4.on_release(KeyCode("c")); app4.on_release(Key.ctrl)
+assert app4.state == "idle"  # Ctrl+C does not start dictation
+print("hotkey state machine OK")

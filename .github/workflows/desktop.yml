@@ -1,0 +1,111 @@
+# Builds the VoiceFlow desktop app for Mac and Windows on every push to main,
+# and publishes them on the repository's Releases page ("Latest").
+name: Desktop app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop_app/**"
+      - "desktop_daemon/**"
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest   # Apple Silicon (M1 and newer)
+            target: mac
+          - os: windows-latest
+            target: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build dashboard
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            desktop_app/requirements.txt
+      - name: Install Python packages
+        working-directory: desktop_app
+        run: python -m pip install -r requirements.txt
+
+      - name: Make icons
+        run: python desktop_app/assets/make_icons.py
+      - name: Mac icon
+        if: matrix.target == 'mac'
+        run: iconutil -c icns desktop_app/assets/icon.iconset -o desktop_app/assets/icon.icns
+
+      - name: Package app
+        run: pyinstaller desktop_app/voiceflow.spec --noconfirm --distpath dist --workpath build
+
+      - name: Check the packaged app starts
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = mac ]; then dist/VoiceFlow.app/Contents/MacOS/VoiceFlow --selftest
+          else dist/VoiceFlow/VoiceFlow.exe --selftest; fi
+
+      - name: Mac disk image
+        if: matrix.target == 'mac'
+        run: |
+          codesign --force --deep --sign - dist/VoiceFlow.app
+          mkdir -p dmg && cp -R dist/VoiceFlow.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname VoiceFlow -srcfolder dmg -ov -format UDZO dist/VoiceFlow-mac.dmg
+
+      - name: Windows installer
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc desktop_app\installer.iss
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: voiceflow-${{ matrix.target }}
+          path: |
+            dist/VoiceFlow-mac.dmg
+            dist/VoiceFlow-Setup.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: VoiceFlow (build ${{ github.run_number }})
+          make_latest: true
+          body: |
+            **Mac:** download `VoiceFlow-mac.dmg`, open it and drag VoiceFlow into Applications.
+            **Windows:** download `VoiceFlow-Setup.exe` and run it.
+            First launch: enter your VoiceFlow website address and access key.
+          files: out/*

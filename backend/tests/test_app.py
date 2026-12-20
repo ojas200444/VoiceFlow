@@ -1,0 +1,262 @@
+"""End-to-end tests with an in-memory database and a fake Gemini. Run:  pytest -q"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import mcp_server
+from app.config import Settings
+from app.main import create_app
+from app.ratelimit import UsageCounter
+
+TOKEN, INSTINCT = "app-token-123", "instinct-token-456"
+
+
+class FakeRepo:
+    def __init__(self):
+        self.files = {}
+        self.t = {"dictations": [], "meetings": [], "custom_dictionary": [], "mom_templates": [
+            {"slug": "standard_mom", "name": "Standard MOM", "instructions": "", "extra_sections": []}],
+            "app_profiles": [{"id": "p1", "match": "whatsapp", "profile": "messaging", "priority": 10}]}
+
+    def _new(self, table, row):
+        row = {"id": str(uuid.uuid4()), "created_at": datetime.now(timezone.utc).isoformat(), **row}
+        if table == "dictations":
+            row["word_count"] = len(row["cleaned_text"].split())
+        self.t[table].append(row)
+        return dict(row)
+
+    def _find(self, table, id, key="id"):
+        return next((r for r in self.t[table] if r[key] == id), None)
+
+    def _between(self, table, start, end):
+        return [dict(r) for r in self.t[table] if start <= _norm(r["created_at"]) < end]
+
+    async def insert_dictation(self, row): return self._new("dictations", row)
+    async def list_dictations(self, start, end, limit=500): return self._between("dictations", start, end)
+    async def recent_dictations(self, limit=20): return self.t["dictations"][-limit:]
+    async def get_dictation(self, id): return self._find("dictations", id)
+    async def update_dictation(self, id, patch):
+        r = self._find("dictations", id); r and r.update(patch); return r
+    async def delete_dictation(self, id): self.t["dictations"] = [r for r in self.t["dictations"] if r["id"] != id]
+
+    async def insert_meeting(self, row): return self._new("meetings", row)
+    async def get_meeting(self, id):
+        r = self._find("meetings", id); return dict(r) if r else None
+    async def update_meeting(self, id, patch):
+        r = self._find("meetings", id); r and r.update(patch); return dict(r) if r else None
+    async def list_meetings(self, start, end, full=False): return self._between("meetings", start, end)
+    async def delete_meeting(self, id): self.t["meetings"] = [r for r in self.t["meetings"] if r["id"] != id]
+    async def open_action_items(self, since): return []
+
+    async def search(self, query, since, limit=25):
+        q = query.lower()
+        return {"dictations": [r for r in self.t["dictations"] if q in r["cleaned_text"].lower()],
+                "meetings": [r for r in self.t["meetings"] if q in (r.get("diarized_transcript") or "").lower()]}
+
+    async def list_terms(self): return self.t["custom_dictionary"]
+    async def upsert_term(self, row):
+        old = self._find("custom_dictionary", row["term"], "term")
+        if old:
+            old.update(row); return old
+        return self._new("custom_dictionary", row)
+    async def update_term(self, id, patch): ...
+    async def delete_term(self, id): ...
+    async def list_templates(self): return self.t["mom_templates"]
+    async def get_template(self, slug): return self._find("mom_templates", slug, "slug")
+    async def upsert_template(self, row): self.t["mom_templates"].append(row); return row
+    async def delete_template(self, slug): ...
+    async def list_profiles(self): return self.t["app_profiles"]
+    async def add_profile(self, row): return self._new("app_profiles", row)
+    async def delete_profile(self, id): ...
+    files: dict = {}
+    async def save_recording(self, path, data, mime): self.files[path] = data; return path
+    async def recording_upload_url(self, path): return f"https://storage.test/upload/{path}?token=x"
+    async def download_recording(self, path):
+        if path not in self.files: raise RuntimeError("Object not found")
+        return self.files[path]
+    async def recording_url(self, path): return "https://example/" + path
+    async def delete_recording(self, path): self.files.pop(path, None)
+    async def user_email_for_jwt(self, jwt): return None
+
+
+def _norm(iso):
+    return datetime.fromisoformat(iso).astimezone(timezone.utc).isoformat()
+
+
+class FakeGemini:
+    def __init__(self):
+        self.usage = UsageCounter()
+        self.calls = []
+
+    async def clean_dictation(self, audio, mime, profile, app, window, terms):
+        self.calls.append(("dictate", profile, [t["term"] for t in terms]))
+        return "Let's meet Thursday at 3 PM with Binge Labs"
+
+    async def transcribe_meeting(self, audio, mime, attendees, owner_name, bookmarks, terms):
+        return "[00:00:01] Agam (You): Let's finalise the VAHDAM contract.\n[00:00:05] Divye: Agreed, send it by Friday."
+
+    async def generate_mom(self, title, date_str, duration, template, transcript, bookmarks):
+        return {"title": "VAHDAM contract review", "executive_summary": ["Contract to be finalised."],
+                "topics": [{"topic": "Contract", "points": ["Final review pending"]}],
+                "decisions": ["Send contract by Friday"],
+                "action_items": [{"item": "Send VAHDAM contract", "owner": "Agam", "timeline": "Friday"}],
+                "follow_up_email": "Subject: Next steps\n\nHi all, ..."}
+
+    async def ask(self, instruction, kind, content):
+        return f"Answer about {kind}"
+
+
+@pytest.fixture
+def client():
+    s = Settings(app_access_token=TOKEN, instinct_access_token=INSTINCT, owner_name="Agam",
+                 timezone="Asia/Kolkata", frontend_dist="/nonexistent", _env_file=None)
+    from app import config
+    config.get_settings.cache_clear()
+    import os
+    os.environ.update(APP_ACCESS_TOKEN=TOKEN, INSTINCT_ACCESS_TOKEN=INSTINCT)
+    repo, gem = FakeRepo(), FakeGemini()
+    app = create_app(repo=repo, gemini=gem, settings=s)
+    with TestClient(app) as c:
+        c.repo, c.gem = repo, gem
+        yield c
+
+
+H = {"Authorization": f"Bearer {TOKEN}"}
+AUDIO = ("clip.webm", b"\x1a\x45\xdf\xa3" + b"\0" * 5000, "audio/webm")
+
+
+def test_auth_required(client):
+    assert client.get("/api/activity").status_code == 401
+    assert client.get("/api/activity", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/instinct-feed").status_code == 401
+    assert client.get("/api/health").status_code == 200
+
+
+def test_dictation_flow(client):
+    client.post("/api/dictionary", headers=H, json={"term": "Binge Labs", "category": "client",
+                                                     "phonetic_hints": "binge labs, bin jelabs"})
+    r = client.post("/api/dictate", headers=H, files={"audio": AUDIO},
+                    data={"app_name": "WhatsApp", "window_title": "Chat with Divye", "duration": "3.2"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"text": "Let's meet Thursday at 3 PM with Binge Labs", "profile": "messaging"}
+    assert client.gem.calls[-1] == ("dictate", "messaging", ["Binge Labs"])
+    act = client.get("/api/activity", headers=H).json()
+    assert act["stats"]["dictations"] == 1 and act["stats"]["dictated_words"] == 9
+    assert "WhatsApp" in act["dictations_by_app"]
+
+
+def test_meeting_flow_and_feed(client):
+    r = client.post("/api/meetings", headers=H, files={"audio": AUDIO},
+                    data={"title": "", "attendees": "Divye, Aditya", "duration": "1800",
+                          "bookmarks": '[{"t": 65, "note": "pricing"}]'})
+    assert r.status_code == 200, r.text
+    mid = r.json()["id"]
+    m = client.get(f"/api/meetings/{mid}", headers=H).json()
+    assert m["status"] == "completed", m
+    assert m["title"] == "VAHDAM contract review"
+    assert "| Send VAHDAM contract | Agam | Friday |" in m["mom_markdown"]
+    assert m["attendees"] == ["Divye", "Aditya"]
+
+    # toggle action item done
+    items = m["action_items"]; items[0]["done"] = True
+    client.patch(f"/api/meetings/{mid}", headers=H, json={"action_items": items})
+
+    html = client.get(f"/instinct-feed?token={INSTINCT}")
+    assert html.status_code == 200 and "<table>" in html.text and "<script" not in html.text
+    md = client.get("/instinct-feed?format=md", headers={"Authorization": f"Bearer {INSTINCT}"}).text
+    assert "## Meetings" in md and "Divye: Agreed" in md and "completed today: 1" in md
+
+    assert m["audio_path"] is None and not client.repo.files  # audio deleted after processing
+    ans = client.post("/api/ask", headers=H, json={"kind": "meeting", "id": mid, "instruction": "objections?"})
+    assert ans.json()["answer"].startswith("Answer about meeting")
+
+
+def test_feed_escapes_html(client):
+    client.repo._new("dictations", {"cleaned_text": "<script>alert(1)</script> hello", "app_context": "Slack"})
+    html = client.get(f"/instinct-feed?token={INSTINCT}").text
+    assert "<script>alert" not in html and "&lt;script&gt;" in html
+
+
+def test_mcp_tools(client):
+    from fastmcp import Client
+
+    client.post("/api/dictate", headers=H, files={"audio": AUDIO}, data={"app_name": "Outlook"})
+
+    async def run():
+        async with Client(mcp_server.mcp) as c:
+            names = {t.name for t in await c.list_tools()}
+            assert names == {"get_daily_summary_data", "search_transcripts", "get_meeting_transcript",
+                             "add_dictionary_term"}
+            res = await c.call_tool("get_daily_summary_data", {})
+            assert res.data["stats"]["dictations"] == 1
+            res = await c.call_tool("add_dictionary_term", {"term": "VAHDAM", "category": "client"})
+            assert res.data["ok"]
+            res = await c.call_tool("search_transcripts", {"query": "thursday"})
+            assert len(res.data["dictations"]) == 1
+
+    asyncio.run(run())
+    assert any(t["term"] == "VAHDAM" for t in client.repo.t["custom_dictionary"])
+
+
+def test_mcp_http_requires_token(client):
+    r = client.post("/instinct/mcp", json={})
+    assert r.status_code == 401
+    r = client.post("/instinct/mcp", headers={"Authorization": f"Bearer {INSTINCT}",
+                                              "Accept": "application/json, text/event-stream"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                     "clientInfo": {"name": "t", "version": "1"}}})
+    assert r.status_code == 200, r.text
+
+
+def test_browser_upload_flow_and_retry(client):
+    r = client.post("/api/meetings/start", headers=H, json={
+        "title": "Sync", "attendees": "Divye", "duration": 600, "bookmarks": [{"t": 5}],
+        "keep_audio": True, "mime": "audio/webm;codecs=opus"})
+    assert r.status_code == 200, r.text
+    mid, url = r.json()["meeting"]["id"], r.json()["upload_url"]
+    assert url.startswith("https://storage.test/upload/") and ".keep.webm" in url
+    assert r.json()["meeting"]["status"] == "uploading"
+
+    # processing before the upload landed → failed, but retryable once the file exists
+    m = client.post(f"/api/meetings/{mid}/process", headers=H).json()
+    assert m["status"] == "failed" and "Could not read" in m["error"]
+    client.repo.files[f"{mid}.keep.webm"] = b"audio" * 1000          # browser PUT arrives
+    assert client.get(f"/api/meetings/{mid}", headers=H).json()["can_retry"]
+    assert client.post(f"/api/meetings/{mid}/retry", headers=H).status_code == 200
+    m = client.get(f"/api/meetings/{mid}", headers=H).json()
+    assert m["status"] == "completed" and m["has_recording"]                # kept on request
+    assert f"{mid}.keep.webm" in client.repo.files
+
+
+def test_device_config_requires_owner(client):
+    assert client.get("/api/device-config").status_code == 401
+    assert client.get("/api/device-config", headers={"Authorization": f"Bearer {INSTINCT}"}).status_code == 401
+    cfg = client.get("/api/device-config", headers=H).json()
+    assert cfg["app_access_token"] == TOKEN and "supabase_service_role_key" in cfg
+
+
+def test_desktop_hooks():
+    from app.config import Settings
+    from app.main import create_app
+
+    class Desk:
+        def __init__(self): self.s = {"hotkey": "ctrl"}; self.opened = []
+        def get_settings(self): return self.s
+        def update_settings(self, b): self.s.update(b); return self.s
+        def open_external(self, url): self.opened.append(url)
+        def show_window(self): self.opened.append("show")
+
+    d = Desk()
+    s = Settings(app_access_token=TOKEN, frontend_dist="/nonexistent", _env_file=None)
+    app = create_app(repo=FakeRepo(), gemini=FakeGemini(), settings=s, desktop=d)
+    with TestClient(app) as c:
+        assert c.put("/api/device/settings", headers=H, json={"hotkey": "fn"}).json()["hotkey"] == "fn"
+        c.post("/api/device/open", headers=H, json={"url": "http://x/record"})
+        assert d.opened == ["http://x/record"]
+        assert c.get("/api/settings/info", headers=H).json()["desktop"] is True

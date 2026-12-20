@@ -1,0 +1,543 @@
+"""VoiceFlow desktop helper — dictate into any app with a global hotkey.
+
+Hold the hotkey and speak, release to paste.  Double-tap it for hands-free mode
+(tap once more to finish).  Runs in the menu bar (macOS) / system tray (Windows).
+
+    python listener.py              # uses config.yaml next to this file
+"""
+from __future__ import annotations
+
+import io
+import logging
+import platform
+import subprocess
+import sys
+import threading
+import time
+import wave
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pyperclip
+import requests
+import sounddevice as sd
+import yaml
+from PIL import Image, ImageDraw
+from pynput import keyboard
+
+IS_MAC = platform.system() == "Darwin"
+IS_WIN = platform.system() == "Windows"
+HERE = Path(__file__).resolve().parent
+DATA_DIR = Path.home() / ".voiceflow"
+DATA_DIR.mkdir(exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(), logging.FileHandler(DATA_DIR / "voiceflow.log", encoding="utf-8")],
+)
+log = logging.getLogger("voiceflow")
+
+DEFAULTS = {
+    "backend_url": "http://localhost:8000",
+    "access_token": "",
+    "hotkey_mac": "fn",             # Fn / Globe key (or "alt_r" for Right Option)
+    "hotkey_windows": "alt_r",      # Right Alt (AltGr on some keyboards)
+    "tap_to_toggle": True,          # tap once to start, tap again to stop (holding still works)
+    "double_tap_hands_free": True,  # only used when tap_to_toggle is off
+    "paste": True,
+    "restore_clipboard": True,
+    "sounds": True,
+    "max_seconds": 180,
+    "sample_rate": 16000,
+    "keep_mic_open": False,        # faster start, but the mic indicator stays on
+    "dashboard_url": "",
+    "overlay": True,               # floating pill at the bottom of the screen while dictating
+}
+
+
+def load_config() -> dict:
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "config.yaml"
+    cfg = dict(DEFAULTS)
+    if path.exists():
+        cfg.update(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    else:
+        log.warning("No config.yaml found at %s — using defaults", path)
+    cfg["backend_url"] = cfg["backend_url"].rstrip("/")
+    return cfg
+
+
+# ---------------------------------------------------------------- active app
+FRIENDLY = {
+    "outlook": "Microsoft Outlook", "olk": "Microsoft Outlook", "winword": "Microsoft Word",
+    "excel": "Microsoft Excel", "ms-teams": "Microsoft Teams", "teams": "Microsoft Teams",
+    "code": "Visual Studio Code", "chrome": "Google Chrome", "msedge": "Microsoft Edge",
+    "firefox": "Firefox", "whatsapp": "WhatsApp", "slack": "Slack", "cursor": "Cursor",
+    "notion": "Notion", "brave": "Brave", "arc": "Arc", "windowsterminal": "Terminal",
+}
+
+
+def active_window() -> tuple[str | None, str | None]:
+    """(app name, window title) of the foreground window. Never raises."""
+    try:
+        if IS_MAC:
+            from AppKit import NSWorkspace  # type: ignore
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            name, pid = app.localizedName(), app.processIdentifier()
+            title = None
+            try:  # window titles need Screen Recording permission; fine without it
+                import Quartz  # type: ignore
+                opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+                for w in Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []:
+                    if w.get("kCGWindowOwnerPID") == pid and w.get("kCGWindowLayer") == 0:
+                        title = w.get("kCGWindowName") or None
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            return name, title
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+
+            import psutil
+
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            n = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe = psutil.Process(pid.value).name().rsplit(".", 1)[0]
+            return FRIENDLY.get(exe.lower(), exe), buf.value or None
+    except Exception as err:  # noqa: BLE001
+        log.debug("active window lookup failed: %s", err)
+    return None, None
+
+
+# --------------------------------------------------------------------- sound
+def chime(kind: str, enabled: bool) -> None:
+    if not enabled:
+        return
+    def play():
+        try:
+            if IS_MAC:
+                f = {"start": "Tink", "stop": "Pop", "error": "Basso"}[kind]
+                subprocess.run(["afplay", f"/System/Library/Sounds/{f}.aiff"], check=False)
+            elif IS_WIN:
+                import winsound
+                winsound.MessageBeep({"start": 0x40, "stop": 0x0, "error": 0x10}[kind])
+        except Exception:  # noqa: BLE001
+            pass
+    threading.Thread(target=play, daemon=True).start()
+
+
+# ------------------------------------------------------------------ recorder
+class Recorder:
+    def __init__(self, rate: int, keep_open: bool):
+        self.rate = rate
+        self.keep_open = keep_open
+        self.frames: list[np.ndarray] = []
+        self.recording = False
+        self.stream: sd.InputStream | None = None
+        self.started = 0.0
+        self.level = 0.0
+        if keep_open:
+            self._open()
+
+    def _open(self):
+        self.stream = sd.InputStream(samplerate=self.rate, channels=1, dtype="int16", callback=self._cb)
+        self.stream.start()
+
+    def _cb(self, data, _frames, _time, _status):
+        if self.recording:
+            self.frames.append(data.copy())
+            rms = float(np.sqrt(np.mean(np.square(data.astype(np.float32))))) if data.size else 0.0
+            self.level = min(1.0, (rms / 4000) ** 0.6)
+
+    def start(self):
+        self.frames = []
+        self.level = 0.0
+        self.recording = True
+        self.started = time.monotonic()
+        if not self.keep_open:
+            self._open()
+
+    def stop(self) -> tuple[bytes, float]:
+        self.recording = False
+        self.level = 0.0
+        dur = time.monotonic() - self.started
+        if not self.keep_open and self.stream:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+        audio = np.concatenate(self.frames) if self.frames else np.zeros((0, 1), dtype="int16")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.rate)
+            w.writeframes(audio.tobytes())
+        return buf.getvalue(), dur
+
+    @staticmethod
+    def is_silent(wav: bytes) -> bool:
+        samples = np.frombuffer(wav[44:], dtype="int16")
+        return samples.size == 0 or float(np.abs(samples).mean()) < 30
+
+
+# -------------------------------------------------------------------- hotkey
+def parse_hotkey(spec: str) -> set[str]:
+    aliases = {"option": "alt", "opt": "alt", "control": "ctrl", "command": "cmd", "win": "cmd", "super": "cmd",
+               "right_option": "alt_r", "right_alt": "alt_r", "right_ctrl": "ctrl_r", "right_cmd": "cmd_r",
+               "left_option": "alt_l", "left_alt": "alt_l", "left_ctrl": "ctrl_l", "left_cmd": "cmd_l"}
+    return {aliases.get(p.strip().lower(), p.strip().lower()) for p in spec.split("+") if p.strip()}
+
+
+def key_name(key) -> str:
+    if isinstance(key, keyboard.Key):
+        n = key.name
+        if n == "alt_gr":
+            return "alt_r"  # Right Alt shows up as AltGr on many layouts
+        if n in ("alt", "ctrl", "shift", "cmd"):
+            return n + "_l"  # macOS reports the left-hand modifiers without a side
+        return n
+    if isinstance(key, keyboard.KeyCode):
+        if key.char:
+            return key.char.lower()
+        if key.vk:
+            return f"vk{key.vk}"
+    return str(key)
+
+
+def in_combo(name: str, combo: set[str]) -> bool:
+    """Is this pressed key part of the hotkey? ("ctrl_l" counts for a generic "ctrl")."""
+    return name in combo or any(
+        c in ("alt", "ctrl", "shift", "cmd") and name.startswith(c + "_") for c in combo)
+
+
+def matches(pressed: set[str], combo: set[str]) -> bool:
+    for k in combo:
+        if k in pressed:
+            continue
+        # a generic modifier ("alt") matches either side ("alt_l"/"alt_r")
+        if k in ("alt", "ctrl", "shift", "cmd") and any(p.startswith(k + "_") for p in pressed):
+            continue
+        return False
+    return True
+
+
+class App:
+    TAP = 0.30          # shorter than this = a tap, not a hold
+    DOUBLE_TAP = 0.45   # max gap between taps
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.combo = parse_hotkey(cfg["hotkey_mac"] if IS_MAC else cfg["hotkey_windows"])
+        self.single_key = len(self.combo) == 1
+        self.rec = Recorder(cfg["sample_rate"], cfg["keep_mic_open"])
+        self.kb = keyboard.Controller()
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.pressed: set[str] = set()
+        self.active = False         # hotkey currently held
+        self.state = "idle"         # idle | holding | hands_free | busy
+        self.press_at = 0.0
+        self.last_tap = 0.0
+        self.cancelled = False
+        self.context: tuple[str | None, str | None] = (None, None)
+        self.enabled = True
+        self.icon = None
+        self.error_until = 0.0
+        self.session = requests.Session()
+        self.session.headers["Authorization"] = f"Bearer {cfg['access_token']}"
+
+    # ----------------------------------------------------------- key events
+    def on_press(self, key):
+        self._key_down(key_name(key))
+
+    def on_release(self, key):
+        self._key_up(key_name(key))
+
+    def mac_intercept(self, event_type, event):
+        """pynput can't report the Fn/Globe key itself, so read it from the raw macOS event."""
+        try:
+            import Quartz  # type: ignore
+            if (event_type == Quartz.kCGEventFlagsChanged
+                    and Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode) == 63):
+                if Quartz.CGEventGetFlags(event) & Quartz.kCGEventFlagMaskSecondaryFn:
+                    if "fn" not in self.pressed:
+                        self._key_down("fn")
+                else:
+                    self._key_up("fn")
+        except Exception as err:  # noqa: BLE001
+            log.debug("fn detection failed: %s", err)
+        return event
+
+    def _key_down(self, name: str):
+        if name == "vk63":
+            return  # Fn is handled in mac_intercept
+        if name == "esc" and self.state == "hands_free":
+            self.rec.stop()  # Esc cancels a dictation without pasting anything
+            self._reset()
+            log.info("Dictation cancelled")
+            return
+        self.pressed.add(name)
+        if not self.enabled:
+            return
+        if self.active and self.state == "holding" and self.single_key and not in_combo(name, self.combo):
+            self.cancelled = True  # e.g. Right-Option + e for an accent: not a dictation
+            return
+        others_held = self.single_key and any(not in_combo(p, self.combo) for p in self.pressed)
+        if not self.active and not others_held and matches(self.pressed, self.combo):
+            self.active = True
+            self._hotkey_down()
+
+    def _key_up(self, name: str):
+        self.pressed.discard(name)
+        if self.active and not matches(self.pressed, self.combo):
+            self.active = False
+            if self.enabled:
+                self._hotkey_up()
+
+    def _hotkey_down(self):
+        now = time.monotonic()
+        if self.state == "hands_free":
+            self._finish()
+            return
+        if self.state != "idle":
+            return
+        self.press_at = now
+        self.cancelled = False
+        self.context = active_window()
+        try:
+            self.rec.start()
+        except Exception as err:  # noqa: BLE001
+            log.error("Microphone error: %s", err)
+            self._notify(f"Microphone error: {err}")
+            chime("error", self.cfg["sounds"])
+            return
+        self.state = "holding"
+        self._set_icon("recording")
+        timer = threading.Timer(self.cfg["max_seconds"], self._timeout)
+        timer.daemon = True
+        timer.start()
+
+    def _hotkey_up(self):
+        if self.state != "holding":
+            return
+        now = time.monotonic()
+        held = now - self.press_at
+        if self.cancelled:
+            self.rec.stop()
+            self._reset()
+            return
+        if held < self.TAP:
+            if self.cfg["tap_to_toggle"]:
+                self.state = "hands_free"  # keep listening until the next tap
+                log.info("Listening — tap again to finish, Esc to cancel")
+                return
+            if self.cfg["double_tap_hands_free"] and self.press_at - self.last_tap < self.DOUBLE_TAP:
+                self.state = "hands_free"  # keep recording until the next tap
+                self.last_tap = 0.0
+                chime("start", self.cfg["sounds"])
+                log.info("Hands-free mode — tap the hotkey again to finish")
+            else:
+                self.last_tap = now
+                self.rec.stop()
+                self._reset()
+            return
+        self._finish()
+
+    def _timeout(self):
+        if self.state in ("holding", "hands_free") and time.monotonic() - self.rec.started >= self.cfg["max_seconds"] - 1:
+            log.info("Max length reached — finishing")
+            self._finish()
+
+    def _finish(self):
+        wav, dur = self.rec.stop()
+        self.state = "busy"
+        self._set_icon("busy")
+        chime("stop", self.cfg["sounds"])
+        self.pool.submit(self._process, wav, dur, *self.context)
+
+    def _reset(self):
+        self.state = "idle"
+        self._set_icon("idle")
+
+    # -------------------------------------------------------------- network
+    def _process(self, wav: bytes, dur: float, app: str | None, title: str | None):
+        try:
+            if dur < 0.4 or Recorder.is_silent(wav):
+                return
+            t0 = time.monotonic()
+            r = self.session.post(
+                f"{self.cfg['backend_url']}/api/dictate",
+                files={"audio": ("dictation.wav", wav, "audio/wav")},
+                data={"app_name": app or "", "window_title": title or "", "duration": f"{dur:.2f}", "source": "desktop"},
+                timeout=45,
+            )
+            if r.status_code == 401:
+                raise RuntimeError("Access token rejected — check access_token in config.yaml")
+            if not r.ok:
+                try:
+                    detail = r.json().get("detail")
+                except ValueError:
+                    detail = r.text[:200]
+                raise RuntimeError(detail or f"HTTP {r.status_code}")
+            text = (r.json().get("text") or "").strip()
+            log.info("%.2fs → %s [%s]: %s", time.monotonic() - t0, app, r.json().get("profile"), text[:80])
+            if text:
+                self._insert(text)
+        except Exception as err:  # noqa: BLE001
+            saved = DATA_DIR / f"failed-{int(time.time())}.wav"
+            saved.write_bytes(wav)
+            log.error("Dictation failed: %s (audio saved to %s)", err, saved)
+            chime("error", self.cfg["sounds"])
+            self.error_until = time.monotonic() + 1.6
+            self._notify(f"Dictation failed: {err}")
+        finally:
+            self._reset()
+
+    def _insert(self, text: str):
+        previous = None
+        if self.cfg["restore_clipboard"]:
+            try:
+                previous = pyperclip.paste()
+            except Exception:  # noqa: BLE001
+                previous = None
+        pyperclip.copy(text)
+        if not self.cfg["paste"]:
+            self._notify("Copied — paste it where you need it")
+            return
+        deadline = time.monotonic() + 2
+        while self.active and time.monotonic() < deadline:  # don't paste while the hotkey is still held
+            time.sleep(0.02)
+        time.sleep(0.05)
+        mod = keyboard.Key.cmd if IS_MAC else keyboard.Key.ctrl
+        with self.kb.pressed(mod):
+            self.kb.press("v")
+            self.kb.release("v")
+        if previous is not None:
+            time.sleep(0.5)  # give the target app time to read the clipboard
+            try:
+                if pyperclip.paste() == text:
+                    pyperclip.copy(previous)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def overlay_snapshot(self) -> tuple[str, float]:
+        if not self.cfg.get("overlay", True):
+            return "hidden", 0.0
+        if time.monotonic() < self.error_until:
+            return "error", 0.0
+        return {
+            "holding": "listening", "hands_free": "handsfree", "busy": "processing",
+        }.get(self.state, "hidden"), self.rec.level
+
+    # ----------------------------------------------------------------- tray
+    def _set_icon(self, state: str):
+        if self.icon:
+            self.icon.icon = make_icon(state if self.enabled else "paused")
+            self.icon.title = {"idle": "VoiceFlow — ready", "recording": "VoiceFlow — listening…",
+                               "busy": "VoiceFlow — writing…", "paused": "VoiceFlow — paused"}[state if self.enabled else "paused"]
+
+    def _notify(self, msg: str):
+        try:
+            if self.icon and getattr(self.icon, "HAS_NOTIFICATION", False):
+                self.icon.notify(msg, "VoiceFlow")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ lifecycle
+    def hotkey_label(self) -> str:
+        names = {"alt_r": "Right Alt/Option", "alt_l": "Left Alt/Option", "fn": "Fn", "ctrl": "Control",
+                 "ctrl_l": "Left Control", "ctrl_r": "Right Control", "cmd_r": "Right Command"}
+        return " + ".join(names.get(k, k) for k in sorted(self.combo))
+
+    def apply(self, cfg: dict) -> None:
+        """Change settings while running (used by the desktop app's Settings page)."""
+        self.cfg.update(cfg)
+        self.combo = parse_hotkey(self.cfg["hotkey_mac"] if IS_MAC else self.cfg["hotkey_windows"])
+        self.single_key = len(self.combo) == 1
+        self.pressed.clear()
+        self.active = False
+        self.session.headers["Authorization"] = f"Bearer {self.cfg['access_token']}"
+
+    def create_overlay(self) -> None:
+        """macOS: call on the main thread before the UI run loop starts."""
+        try:
+            from overlay import create_overlay
+            self.overlay = create_overlay(self.overlay_snapshot)
+        except Exception as err:  # noqa: BLE001
+            log.warning("Floating indicator unavailable: %s", err)
+
+    def start_listening(self) -> None:
+        opts = {"darwin_intercept": self.mac_intercept} if IS_MAC else {}
+        self.keyboard_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **opts)
+        self.keyboard_listener.start()
+        self._check_backend()
+        verb = "Tap" if self.cfg["tap_to_toggle"] else "Hold"
+        log.info("Ready. %s %s to dictate.", verb, self.hotkey_label())
+
+    def run(self):
+        """Stand-alone helper: tray icon + hotkey (the desktop app uses the pieces above instead)."""
+        import pystray
+
+        def toggle(_icon, _item):
+            self.enabled = not self.enabled
+            self._set_icon("idle")
+
+        def open_dashboard(_icon, _item):
+            webbrowser.open(self.cfg.get("dashboard_url") or self.cfg["backend_url"])
+
+        def quit_app(icon, _item):
+            self.keyboard_listener.stop()
+            icon.stop()
+
+        verb = "Tap" if self.cfg["tap_to_toggle"] else "Hold"
+        menu = pystray.Menu(
+            pystray.MenuItem(f"{verb} {self.hotkey_label()} to dictate", None, enabled=False),
+            pystray.MenuItem("Enabled", toggle, checked=lambda _i: self.enabled),
+            pystray.MenuItem("Open dashboard", open_dashboard),
+            pystray.MenuItem("Open log folder", lambda *_: webbrowser.open(DATA_DIR.as_uri())),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit VoiceFlow", quit_app),
+        )
+        self.icon = pystray.Icon("voiceflow", make_icon("idle"), "VoiceFlow — ready", menu)
+        if self.cfg["overlay"]:
+            self.create_overlay()
+        self.start_listening()
+        self.icon.run()  # must be on the main thread (macOS)
+
+    def _check_backend(self):
+        def check():
+            try:
+                r = self.session.get(f"{self.cfg['backend_url']}/api/me", timeout=15)
+                if r.status_code == 401:
+                    self._notify("Access key rejected — sign in again")
+                    log.error("Access token rejected by %s", self.cfg["backend_url"])
+                elif r.ok:
+                    log.info("Connected to %s", self.cfg["backend_url"])
+            except Exception as err:  # noqa: BLE001
+                log.warning("Backend not reachable yet (%s): %s", self.cfg["backend_url"], err)
+        threading.Thread(target=check, daemon=True).start()
+
+
+def make_icon(state: str) -> Image.Image:
+    colors = {"idle": (40, 40, 40), "recording": (230, 57, 70), "busy": (240, 160, 40), "paused": (150, 150, 150)}
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, 62, 62), radius=16, fill=colors[state])
+    for x, h in ((14, 14), (25, 28), (36, 40), (47, 22)):
+        d.rounded_rectangle((x, 32 - h // 2, x + 5, 32 + h // 2), radius=3, fill=(255, 255, 255))
+    return img
+
+
+if __name__ == "__main__":
+    config = load_config()
+    if not config.get("access_token"):
+        log.error("Set access_token in config.yaml (your APP_ACCESS_TOKEN)")
+        sys.exit(1)
+    App(config).run()

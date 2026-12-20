@@ -1,0 +1,314 @@
+import { Bot, Copy, ExternalLink, Gauge, Keyboard, Laptop, LogOut, Plus, Trash2, Wand2 } from 'lucide-react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Badge, Button, Card, Input, PageHeader, Select, Spinner, useToast } from '../components/ui'
+import { API_BASE, api, PROFILE_LABELS, type Profile, type ProfileRule } from '../lib/api'
+import { useAuth } from '../lib/auth'
+import { copy, localDate } from '../lib/format'
+import { HOTKEYS, type DeviceSettings } from '../lib/desktop'
+
+interface Info {
+  desktop: boolean
+  web_url: string
+  download_url: string
+  models: { dictation: string; meetings: string }
+  usage: { quota_day: string; requests: Record<string, number> } | null
+  timezone: string
+  feed_url: string
+  mcp_url: string
+  instinct_token: string
+  instinct_configured: boolean
+}
+
+export default function Settings() {
+  const { signOut } = useAuth()
+  const [info, setInfo] = useState<Info | null>(null)
+  useEffect(() => {
+    api<Info>('/api/settings/info').then(setInfo).catch(() => {})
+  }, [])
+
+  return (
+    <>
+      <PageHeader title="Settings" />
+      <div className="space-y-5">
+        {info?.desktop && <ThisDevice />}
+        <AppStyles />
+        <Section icon={<Bot className="size-4" />} title="Instinct connection" desc="Two ways for Instinct to read your day. Use whichever Instinct supports.">
+          {!info ? (
+            <Spinner />
+          ) : !info.instinct_configured ? (
+            <p className="text-sm text-amber-700">Set INSTINCT_ACCESS_TOKEN in the backend .env to enable this.</p>
+          ) : (
+            <div className="space-y-4">
+              <CopyRow
+                label="Daily feed for Instinct's browser"
+                value={`${info.feed_url}?token=${info.instinct_token}`}
+                display={`${info.feed_url}?token=••••••`}
+                extra={
+                  <a
+                    className="inline-flex items-center gap-1 text-xs text-accent-600 hover:underline"
+                    href={`${API_BASE}/instinct-feed?date=${localDate()}&token=${info.instinct_token}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Preview today <ExternalLink className="size-3" />
+                  </a>
+                }
+                hint="Add &date=YYYY-MM-DD for another day (defaults to today), &format=md for plain Markdown, &transcripts=false for a shorter page."
+              />
+              <CopyRow label="MCP server URL (streamable HTTP)" value={info.mcp_url} />
+              <CopyRow label="Access token (send as  Authorization: Bearer …)" value={info.instinct_token} display="••••••••••••••••" />
+              <p className="text-xs text-stone-500">
+                MCP tools: <code>get_daily_summary_data</code>, <code>search_transcripts</code>, <code>get_meeting_transcript</code>,{' '}
+                <code>add_dictionary_term</code>.
+              </p>
+            </div>
+          )}
+        </Section>
+
+        {info && !info.desktop && (
+          <Section icon={<Keyboard className="size-4" />} title="Desktop app" desc="Dictate into any app (WhatsApp, Outlook, VS Code…) with one key, on Mac and Windows.">
+            <ol className="list-decimal space-y-1.5 pl-5 text-sm text-stone-700">
+              <li>
+                Download VoiceFlow for your computer
+                {info.download_url ? (
+                  <>
+                    {' '}
+                    from{' '}
+                    <a className="text-accent-600 underline" href={info.download_url} target="_blank" rel="noreferrer">
+                      the downloads page
+                    </a>
+                  </>
+                ) : (
+                  ' (set DOWNLOAD_URL to show the link here)'
+                )}
+                , install it and open it.
+              </li>
+              <li>
+                When it asks, enter this web address: <code>{info.web_url || window.location.origin}</code>
+              </li>
+              <li>…and your access key (the APP_ACCESS_TOKEN you sign in with). That's it: everything stays in sync with this page.</li>
+            </ol>
+          </Section>
+        )}
+
+        <Section icon={<Gauge className="size-4" />} title="Gemini usage" desc="Requests this server has made today (resets at midnight Pacific, like Google's free-tier quota).">
+          {!info ? (
+            <Spinner />
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {[
+                ['Dictation model', info.models.dictation],
+                ['Meetings model', info.models.meetings],
+              ].map(([label, model]) => (
+                <div key={label} className="rounded-xl bg-stone-50 p-4">
+                  <div className="text-xs text-stone-500">{label}</div>
+                  <div className="mt-0.5 font-mono text-sm">{model}</div>
+                  <div className="mt-2 text-2xl font-semibold tabular-nums">
+                    {info.usage?.requests[model] ?? 0} <span className="text-sm font-normal text-stone-500">requests today</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="mt-3 text-xs text-stone-500">Check your exact free-tier limits at aistudio.google.com → Usage &amp; limits.</p>
+        </Section>
+
+        <div className="pt-2">
+          <Button variant="secondary" icon={<LogOut className="size-4" />} onClick={signOut}>
+            Sign out
+          </Button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+function Section({ icon, title, desc, children }: { icon: ReactNode; title: string; desc?: string; children: ReactNode }) {
+  return (
+    <Card className="p-6">
+      <div className="mb-4">
+        <h2 className="flex items-center gap-2 font-semibold">
+          <span className="text-stone-400">{icon}</span>
+          {title}
+        </h2>
+        {desc && <p className="mt-0.5 text-sm text-stone-500">{desc}</p>}
+      </div>
+      {children}
+    </Card>
+  )
+}
+
+function CopyRow({ label, value, display, hint, extra }: { label: string; value: string; display?: string; hint?: string; extra?: ReactNode }) {
+  const toast = useToast()
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <span className="text-[13px] font-medium text-stone-700">{label}</span>
+        {extra}
+      </div>
+      <div className="flex gap-2">
+        <code className="flex h-10 min-w-0 flex-1 items-center truncate rounded-lg border border-stone-200 bg-stone-50 px-3 text-[13px] text-stone-700">
+          {display ?? value}
+        </code>
+        <Button variant="secondary" icon={<Copy className="size-4" />} onClick={async () => (await copy(value)) && toast('Copied')}>
+          Copy
+        </Button>
+      </div>
+      {hint && <p className="mt-1 text-xs text-stone-500">{hint}</p>}
+    </div>
+  )
+}
+
+function AppStyles() {
+  const toast = useToast()
+  const [rules, setRules] = useState<ProfileRule[] | null>(null)
+  const [match, setMatch] = useState('')
+  const [profile, setProfile] = useState<Profile>('messaging')
+
+  const load = () => api<ProfileRule[]>('/api/profiles').then(setRules).catch(() => setRules([]))
+  useEffect(() => void load(), [])
+
+  async function add(e: FormEvent) {
+    e.preventDefault()
+    if (!match.trim()) return
+    try {
+      await api('/api/profiles', { json: { match: match.trim(), profile, priority: 5 } })
+      setMatch('')
+      load()
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    }
+  }
+
+  const tone = { messaging: 'green', formal_email: 'accent', technical: 'amber', general: 'stone' } as const
+
+  return (
+    <Section
+      icon={<Wand2 className="size-4" />}
+      title="Writing style per app"
+      desc="The desktop app checks which app you're typing in and formats your words to match. First match wins; your own rules are checked first."
+    >
+      <form onSubmit={add} className="mb-4 flex flex-wrap gap-2">
+        <Input className="min-w-40 flex-1" value={match} onChange={(e) => setMatch(e.target.value)} placeholder="App or window name, e.g. Notion" />
+        <Select className="w-auto" value={profile} onChange={(e) => setProfile(e.target.value as Profile)}>
+          {(Object.keys(PROFILE_LABELS) as Profile[]).map((p) => (
+            <option key={p} value={p}>
+              {PROFILE_LABELS[p]}
+            </option>
+          ))}
+        </Select>
+        <Button type="submit" icon={<Plus className="size-4" />}>
+          Add rule
+        </Button>
+      </form>
+      {rules === null ? (
+        <Spinner />
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          {rules.map((r) => (
+            <span key={r.id} className="group inline-flex items-center gap-1.5 rounded-lg border border-stone-200 py-1 pr-1 pl-2.5 text-sm">
+              {r.match}
+              <Badge tone={tone[r.profile]}>{PROFILE_LABELS[r.profile]}</Badge>
+              <button
+                title="Remove"
+                className="rounded p-0.5 text-stone-300 hover:text-red-600"
+                onClick={async () => {
+                  await api(`/api/profiles/${r.id}`, { method: 'DELETE' })
+                  load()
+                }}
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+    </Section>
+  )
+}
+
+function ThisDevice() {
+  const toast = useToast()
+  const [d, setD] = useState<DeviceSettings | null>(null)
+  useEffect(() => {
+    api<DeviceSettings>('/api/device/settings').then(setD).catch(() => {})
+  }, [])
+
+  async function save(patch: Partial<DeviceSettings>) {
+    if (!d) return
+    const next = { ...d, ...patch }
+    setD(next)
+    try {
+      setD(await api<DeviceSettings>('/api/device/settings', { method: 'PUT', json: patch }))
+      toast('Saved')
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    }
+  }
+
+  if (!d) return null
+  return (
+    <Section icon={<Laptop className="size-4" />} title="This computer" desc={`VoiceFlow ${d.version} · these settings only apply to this ${d.platform === 'mac' ? 'Mac' : 'PC'}.`}>
+      <div className="divide-y divide-stone-100">
+        <Row title="Shortcut key" desc="The key you press to start dictating in any app.">
+          <Select className="w-auto" value={d.hotkey} onChange={(e) => save({ hotkey: e.target.value })}>
+            {(HOTKEYS[d.platform] ?? HOTKEYS.mac).map((h) => (
+              <option key={h.value} value={h.value}>
+                {h.label}
+              </option>
+            ))}
+          </Select>
+        </Row>
+        <Row title="How it starts" desc={d.tap_to_toggle ? 'Tap to start, tap again to finish. Esc cancels. Holding also works.' : 'Hold while you speak, let go to paste. Double-tap for hands-free.'}>
+          <Select className="w-auto" value={d.tap_to_toggle ? 'tap' : 'hold'} onChange={(e) => save({ tap_to_toggle: e.target.value === 'tap' })}>
+            <option value="tap">Tap to start / stop</option>
+            <option value="hold">Hold to talk</option>
+          </Select>
+        </Row>
+        <Row title="Floating indicator" desc="The small pill at the bottom of the screen while you dictate.">
+          <Switch on={d.overlay} onChange={(v) => save({ overlay: v })} />
+        </Row>
+        <Row title="Paste automatically" desc="Off = the text is only copied, you paste it yourself.">
+          <Switch on={d.paste} onChange={(v) => save({ paste: v })} />
+        </Row>
+        <Row title="Sounds" desc="A soft click when dictation starts and stops.">
+          <Switch on={d.sounds} onChange={(v) => save({ sounds: v })} />
+        </Row>
+        <Row title="Open at login" desc="Start VoiceFlow automatically when you sign in to your computer.">
+          <Switch on={d.launch_at_login} onChange={(v) => save({ launch_at_login: v })} />
+        </Row>
+      </div>
+      {d.web_url && (
+        <p className="mt-4 text-xs text-stone-500">
+          Synced with <a className="underline" href={d.web_url} target="_blank" rel="noreferrer">{d.web_url}</a>
+        </p>
+      )}
+    </Section>
+  )
+}
+
+function Row({ title, desc, children }: { title: string; desc: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+      <div className="min-w-0 flex-1">
+        <div className="text-sm font-medium">{title}</div>
+        <div className="text-[13px] text-stone-500">{desc}</div>
+      </div>
+      {children}
+    </div>
+  )
+}
+
+function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      onClick={() => onChange(!on)}
+      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${on ? 'bg-stone-900' : 'bg-stone-300'}`}
+    >
+      <span className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow transition-transform ${on ? 'translate-x-5' : ''}`} />
+    </button>
+  )
+}

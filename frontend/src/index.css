@@ -1,0 +1,37 @@
+@import '@fontsource-variable/inter';
+@import 'tailwindcss';
+@plugin '@tailwindcss/typography';
+
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --color-accent-50: oklch(0.97 0.02 285);
+  --color-accent-100: oklch(0.94 0.04 285);
+  --color-accent-500: oklch(0.58 0.2 285);
+  --color-accent-600: oklch(0.51 0.22 285);
+  --color-accent-700: oklch(0.45 0.2 285);
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: 'cv11', 'ss01';
+  }
+  body {
+    @apply bg-stone-50 text-stone-900;
+  }
+  ::selection {
+    @apply bg-accent-100;
+  }
+}
+
+/* subtle pulsing ring for the live recording button */
+@keyframes ring {
+  0% { box-shadow: 0 0 0 0 rgb(239 68 68 / 0.35); }
+  100% { box-shadow: 0 0 0 18px rgb(239 68 68 / 0); }
+}
+.recording-ring { animation: ring 1.4s ease-out infinite; }
+
+.prose table { @apply text-sm; }
+.prose pre { @apply bg-stone-100 text-stone-800 whitespace-pre-wrap; }
+.prose :where(code):not(:where(pre *))::before,
+.prose :where(code):not(:where(pre *))::after { content: none; }
