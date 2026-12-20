@@ -1,5 +1,7 @@
 ; Windows installer for VoiceFlow (built by GitHub Actions with Inno Setup)
-#define AppVersion "1.1.0"
+#ifndef AppVersion
+  #define AppVersion "1.2.0"
+#endif
 
 [Setup]
 AppId={{6F7C1E2A-5B3D-4C8E-9A1F-3D2C1B0A9E87}
@@ -13,6 +15,7 @@ OutputDir=..\dist
 OutputBaseFilename=VoiceFlow-Setup
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\VoiceFlow.exe
+CloseApplications=force
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

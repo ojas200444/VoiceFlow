@@ -278,6 +278,7 @@ function ThisDevice() {
           <Switch on={d.launch_at_login} onChange={(v) => save({ launch_at_login: v })} />
         </Row>
       </div>
+      <UpdateRow d={d} onChange={setD} />
       {d.web_url && (
         <p className="mt-4 text-xs text-stone-500">
           Synced with <a className="underline" href={d.web_url} target="_blank" rel="noreferrer">{d.web_url}</a>
@@ -310,5 +311,54 @@ function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void 
     >
       <span className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow transition-transform ${on ? 'translate-x-5' : ''}`} />
     </button>
+  )
+}
+
+function UpdateRow({ d, onChange }: { d: DeviceSettings; onChange: (d: DeviceSettings) => void }) {
+  const toast = useToast()
+  const u = d.update
+  // poll while a check or download is running
+  useEffect(() => {
+    if (!u || (u.status !== 'checking' && u.status !== 'downloading')) return
+    const t = setInterval(() => api<DeviceSettings>('/api/device/settings').then(onChange).catch(() => {}), 2000)
+    return () => clearInterval(t)
+  }, [u, onChange])
+  if (!u || u.status === 'disabled') return null
+
+  const text =
+    u.status === 'ready'
+      ? `Version ${u.available} is ready. It installs by itself when you're not using VoiceFlow, or now:`
+      : u.status === 'downloading'
+        ? `Downloading version ${u.available}…`
+        : u.status === 'checking'
+          ? 'Checking for updates…'
+          : u.status === 'error'
+            ? `Couldn't check for updates (${u.error}). It will try again later.`
+            : `You're on the latest version (${u.current}). Updates install automatically.`
+  return (
+    <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-stone-50 px-4 py-3">
+      <span className="min-w-0 flex-1 text-[13px] text-stone-600">{text}</span>
+      {u.status === 'ready' ? (
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={async () => {
+            toast('Restarting to update…')
+            await api('/api/device/update/install', { method: 'POST' }).catch(() => {})
+          }}
+        >
+          Restart now
+        </Button>
+      ) : (
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={u.status === 'checking' || u.status === 'downloading'}
+          onClick={async () => onChange({ ...d, update: await api('/api/device/update/check', { method: 'POST' }) })}
+        >
+          Check now
+        </Button>
+      )}
+    </div>
   )
 }

@@ -6,9 +6,11 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
-sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "desktop_daemon")]
+sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "desktop_daemon"), str(ROOT / "desktop_app")]
 IS_MAC, IS_WIN = sys.platform == "darwin", sys.platform == "win32"
-VERSION = "1.1.0"
+_v = {}
+exec((ROOT / "desktop_app" / "version.py").read_text(), _v)
+VERSION = _v["VERSION"].split("-")[0]
 
 datas = [
     (str(ROOT / "frontend" / "dist"), "web"),
@@ -17,7 +19,7 @@ datas = [
 for pkg in ("fastmcp", "mcp", "certifi", "google.genai"):
     datas += collect_data_files(pkg)
 
-hidden = ["listener", "overlay"]
+hidden = ["listener", "overlay", "updater", "version"]
 for pkg in ("app", "uvicorn", "fastmcp", "mcp", "webview", "pystray", "supabase", "postgrest", "storage3",
             "supabase_auth", "realtime", "google.genai", "markdown_it"):
     hidden += collect_submodules(pkg, filter=lambda n: ".cli" not in n and ".tests" not in n, on_error="ignore")
@@ -26,7 +28,7 @@ hidden += (["pynput.keyboard._darwin", "pynput.mouse._darwin", "ApplicationServi
 
 a = Analysis(
     [str(ROOT / "desktop_app" / "voiceflow_app.py")],
-    pathex=[str(ROOT / "backend"), str(ROOT / "desktop_daemon")],
+    pathex=[str(ROOT / "backend"), str(ROOT / "desktop_daemon"), str(ROOT / "desktop_app")],
     datas=datas,
     hiddenimports=hidden,
     excludes=["pytest", "matplotlib", "IPython"] + (["tkinter"] if IS_MAC else []),

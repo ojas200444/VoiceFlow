@@ -33,6 +33,13 @@ export interface DeviceSettings {
   paste: boolean
   web_url: string
   version: string
+  update?: {
+    status: 'idle' | 'checking' | 'downloading' | 'ready' | 'up_to_date' | 'error' | 'disabled'
+    current: string
+    available: string | null
+    notes: string
+    error: string
+  }
 }
 
 export const HOTKEYS: Record<DeviceSettings['platform'], { value: string; label: string }[]> = {

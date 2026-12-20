@@ -69,7 +69,9 @@ Then allow what it asks for: **Microphone**, and on Mac **Accessibility** + **In
 **Using it:** tap **Control** (Mac) / **Right Ctrl** (Windows), speak, tap again and the text is pasted where your cursor is. Esc cancels.
 Change the key, tap/hold, the pill, sounds and open-at-login in the app under **Settings → This computer**.
 
-> After each app update on Mac, macOS may ask for Accessibility / Input Monitoring again. Unsigned apps get a new identity with every build. Switch VoiceFlow off and on in those two lists if the shortcut stops responding.
+**Updates are automatic.** Every push to `main` publishes a new version plus `latest.json`. Installed apps check it shortly after starting and every 4 hours, download the new version in the background, verify its checksum, and install it when you're not using VoiceFlow (at the next start, or after the window has been hidden for 2 minutes with no dictation). It reopens by itself in a few seconds. Settings → This computer shows the version and has **Check now** / **Restart now**.
+
+To keep macOS permissions across updates, add the two signing secrets `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD` to the repo (Settings → Secrets and variables → Actions). Without them, builds use a throwaway signature and macOS asks for Accessibility / Input Monitoring again after each update.
 
 ### 6. Connect Instinct
 Website → **Settings → Instinct connection** shows both links, ready to copy:

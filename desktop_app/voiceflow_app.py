@@ -26,7 +26,6 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.1.0"
 APP_NAME = "VoiceFlow"
 PORT = 47821  # fixed, so the dashboard keeps its saved preferences between launches
 IS_MAC = platform.system() == "Darwin"
@@ -57,6 +56,10 @@ def data_dir() -> Path:
 if not getattr(sys, "frozen", False):  # development: import the shared code from the repo
     sys.path.insert(0, str(resource_dir() / "backend"))
     sys.path.insert(0, str(resource_dir() / "desktop_daemon"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from updater import Updater  # noqa: E402
+from version import UPDATE_URL, VERSION  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -192,13 +195,24 @@ class DesktopApp:
         self.engine = None  # the hotkey + recorder + paste engine (desktop_daemon/listener.py)
         self.server = None
         self.quitting = False
+        self.window_visible = not BACKGROUND
+        self.updater = Updater(VERSION, UPDATE_URL, data_dir(), SSL_CONTEXT, on_change=self._refresh_tray)
 
     # -- things the backend's /api/device/* endpoints call ---------------------
     def get_settings(self) -> dict:
         d = self.store.data["device"]
         return {**d, "platform": PLATFORM, "version": VERSION,
                 "web_url": (self.store.data.get("cloud") or {}).get("web_url", ""),
-                "accessibility": mac_accessibility_ok()}
+                "accessibility": mac_accessibility_ok(), "update": self.updater.snapshot()}
+
+    def check_updates(self) -> dict:
+        self.updater.check_now()
+        return self.updater.snapshot()
+
+    def apply_update(self) -> dict:
+        if not self.updater.install(self.quit):
+            return self.updater.snapshot()
+        return {"status": "installing"}
 
     def update_settings(self, patch: dict) -> dict:
         allowed = set(DEVICE_DEFAULTS)
@@ -220,6 +234,7 @@ class DesktopApp:
         if self.window:
             self.window.show()
             self.window.restore()
+            self.window_visible = True
 
     # -- engine ----------------------------------------------------------------
     def _engine_cfg(self) -> dict:
@@ -296,6 +311,9 @@ class DesktopApp:
             menu = pystray.Menu(
                 pystray.MenuItem("Open VoiceFlow", lambda *_: self.show_window(), default=True),
                 pystray.MenuItem(label, None, enabled=False),
+                pystray.MenuItem(
+                    lambda _i: f"Restart to update ({self.updater.available})", lambda *_: self.apply_update(),
+                    visible=lambda _i: self.updater.ready),
                 pystray.MenuItem("Pause dictation", self._toggle_pause,
                                  checked=lambda _i: bool(self.engine and not self.engine.enabled)),
                 pystray.Menu.SEPARATOR,
@@ -344,6 +362,7 @@ class DesktopApp:
         if self.quitting or not self.tray:
             return True  # no tray icon to come back from: really close
         self.window.hide()  # keep running in the menu bar / tray
+        self.window_visible = False
         return False
 
     def after_start(self) -> None:
@@ -366,12 +385,31 @@ class DesktopApp:
             log.warning("Accessibility permission missing — macOS will show a prompt")
         self.window.load_url(self.dashboard_url())
         self._refresh_tray()
+        self.updater.start()
+        threading.Thread(target=self._install_when_idle, daemon=True, name="update-idle").start()
+
+    def _install_when_idle(self) -> None:
+        """Install a downloaded update once you're not using VoiceFlow: window hidden, no dictation."""
+        quiet_since = None
+        while not self.quitting:
+            time.sleep(30)
+            idle = (self.updater.ready and not self.window_visible
+                    and (not self.engine or self.engine.state == "idle"))
+            if not idle:
+                quiet_since = None
+                continue
+            quiet_since = quiet_since or time.monotonic()
+            if time.monotonic() - quiet_since >= 120:
+                self.updater.install(self.quit)
+                return
 
     def run(self) -> None:
         import webview
 
         if other_instance_running(self.store):
             return
+        if self.updater.pending_install() and self.updater.install(lambda: os._exit(0)):
+            return  # a downloaded update is being installed; VoiceFlow reopens by itself
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         set_launch_at_login(self.store.data["device"]["launch_at_login"])
         self.make_engine()
@@ -473,7 +511,8 @@ use “Sign out of this computer” in the menu-bar icon and connect again.</p><
 def selftest() -> int:
     """Used by the automatic build to check the packaged app is complete: `VoiceFlow --selftest`."""
     problems = []
-    for mod in ("app.main", "listener", "overlay", "webview", "uvicorn", "google.genai", "supabase", "fastmcp"):
+    for mod in ("app.main", "listener", "overlay", "webview", "uvicorn", "google.genai", "supabase", "fastmcp",
+                "updater", "version"):
         try:
             __import__(mod)
         except Exception as err:  # noqa: BLE001
@@ -498,7 +537,7 @@ def selftest() -> int:
 def main() -> None:
     if "--selftest" in sys.argv:
         sys.exit(selftest())
-    log.info("VoiceFlow %s starting on %s", VERSION, PLATFORM)
+    log.info("VoiceFlow %s starting on %s (updates: %s)", VERSION, PLATFORM, UPDATE_URL or "off")
     DesktopApp().run()
 
 

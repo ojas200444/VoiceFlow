@@ -1,5 +1,6 @@
-# Builds the VoiceFlow desktop app for Mac and Windows on every push to main,
-# and publishes them on the repository's Releases page ("Latest").
+# Builds the VoiceFlow desktop app for Mac and Windows on every push to main and
+# publishes it on Releases with `latest.json`, which installed apps check to update
+# themselves automatically.
 name: Desktop app
 
 on:
@@ -16,6 +17,9 @@ on:
 permissions:
   contents: write
 
+env:
+  VERSION: 1.2.${{ github.run_number }}
+
 jobs:
   build:
     strategy:
@@ -29,6 +33,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Stamp version
+        shell: bash
+        run: |
+          cat > desktop_app/version.py <<PY
+          VERSION = "${VERSION}"
+          UPDATE_URL = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+          PY
 
       - uses: actions/setup-node@v7
         with:
@@ -67,10 +79,39 @@ jobs:
           if [ "${{ matrix.target }}" = mac ]; then dist/VoiceFlow.app/Contents/MacOS/VoiceFlow --selftest
           else dist/VoiceFlow/VoiceFlow.exe --selftest; fi
 
-      - name: Mac disk image
+      # Signing with the same certificate every time lets macOS keep Microphone /
+      # Accessibility / Input Monitoring permissions across automatic updates.
+      - name: Sign Mac app
+        if: matrix.target == 'mac'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          APP=dist/VoiceFlow.app
+          signed=no
+          if [ -n "$MACOS_CERT_P12" ]; then
+            KC="$RUNNER_TEMP/build.keychain"
+            security create-keychain -p ci "$KC"
+            security set-keychain-settings -t 3600 "$KC"
+            security unlock-keychain -p ci "$KC"
+            security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+            echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci "$KC" >/dev/null
+            ID=$(security find-identity -p codesigning "$KC" | awk '/\)/{print $2; exit}')
+            echo "Signing identity: $ID"
+            if [ -n "$ID" ] && codesign --force --deep --sign "$ID" --keychain "$KC" "$APP"; then signed=yes; fi
+          fi
+          if [ "$signed" = no ]; then
+            echo "::warning::No MACOS_CERT_P12 secret (or signing failed): using an ad-hoc signature. macOS will ask for permissions again after each update."
+            codesign --force --deep --sign - "$APP"
+          fi
+          codesign -dr - "$APP" || true
+
+      - name: Mac downloads
         if: matrix.target == 'mac'
         run: |
-          codesign --force --deep --sign - dist/VoiceFlow.app
+          ditto -c -k --sequesterRsrc --keepParent dist/VoiceFlow.app dist/VoiceFlow-mac.zip
           mkdir -p dmg && cp -R dist/VoiceFlow.app dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname VoiceFlow -srcfolder dmg -ov -format UDZO dist/VoiceFlow-mac.dmg
 
@@ -81,13 +122,14 @@ jobs:
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-          & $iscc desktop_app\installer.iss
+          & $iscc "/DAppVersion=$env:VERSION" desktop_app\installer.iss
 
       - uses: actions/upload-artifact@v7
         with:
           name: voiceflow-${{ matrix.target }}
           path: |
             dist/VoiceFlow-mac.dmg
+            dist/VoiceFlow-mac.zip
             dist/VoiceFlow-Setup.exe
           if-no-files-found: error
 
@@ -99,13 +141,31 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - name: Write latest.json (what installed apps check for updates)
+        env:
+          TAG: build-${{ github.run_number }}
+          NOTES: ${{ github.event.head_commit.message }}
+        run: |
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          python3 -c "
+          import hashlib, json, os
+          sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
+          base = '$base'
+          notes = (os.environ.get('NOTES') or '').split('\n')[0][:200]
+          json.dump({
+            'version': os.environ['VERSION'], 'notes': notes,
+            'mac': {'url': base + '/VoiceFlow-mac.zip', 'sha256': sha('out/VoiceFlow-mac.zip')},
+            'windows': {'url': base + '/VoiceFlow-Setup.exe', 'sha256': sha('out/VoiceFlow-Setup.exe')},
+          }, open('out/latest.json', 'w'), indent=2)
+          "
+          cat out/latest.json
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: build-${{ github.run_number }}
-          name: VoiceFlow (build ${{ github.run_number }})
+          name: VoiceFlow ${{ env.VERSION }}
           make_latest: true
           body: |
-            **Mac:** download `VoiceFlow-mac.dmg`, open it and drag VoiceFlow into Applications.
-            **Windows:** download `VoiceFlow-Setup.exe` and run it.
-            First launch: enter your VoiceFlow website address and access key.
+            **First install — Mac:** download `VoiceFlow-mac.dmg`, open it and drag VoiceFlow into Applications.
+            **First install — Windows:** download `VoiceFlow-Setup.exe` and run it.
+            Already installed? Nothing to do: VoiceFlow updates itself to this version automatically.
           files: out/*

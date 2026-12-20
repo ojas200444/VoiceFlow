@@ -419,6 +419,14 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             desktop.open_external(str(body.get("url") or ""))
             return {"ok": True}
 
+        @app.post("/api/device/update/check", dependencies=owner)
+        async def device_update_check():
+            return desktop.check_updates()
+
+        @app.post("/api/device/update/install", dependencies=owner)
+        async def device_update_install():
+            return desktop.apply_update()
+
         @app.post("/api/device/show", dependencies=owner)
         async def device_show():
             desktop.show_window()
