@@ -2,6 +2,8 @@
 
 **Wispr Flow-style dictation + Granola-style meeting notes, on free tiers, readable by Instinct.**
 
+**Website:** https://voiceflow-tawny.vercel.app · **Download the app:** [latest release](https://github.com/ojas200444/VoiceFlow/releases/latest)
+
 You get two things that stay in sync, because both use the same Supabase database:
 
 | | What it is |
