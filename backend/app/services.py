@@ -1,6 +1,7 @@
 """Business logic shared by the REST API and the MCP server."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timedelta
@@ -22,15 +23,39 @@ class Services:
         self.tz = tz
         self.owner_name = owner_name
         self._cache: dict[str, tuple[float, list]] = {}
+        self._refreshing: set[str] = set()
+        self._tasks: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------ caching
     async def _cached(self, key: str, loader):
+        """Return the cached list straight away; if it's older than CACHE_TTL, refresh it in the
+        background so a dictation never waits on the database."""
         hit = self._cache.get(key)
-        if hit and time.monotonic() - hit[0] < CACHE_TTL:
-            return hit[1]
-        val = await loader()
-        self._cache[key] = (time.monotonic(), val)
-        return val
+        if hit is None:
+            val = await loader()
+            self._cache[key] = (time.monotonic(), val)
+            return val
+        if time.monotonic() - hit[0] >= CACHE_TTL and key not in self._refreshing:
+            self._refreshing.add(key)
+
+            async def refresh():
+                try:
+                    self._cache[key] = (time.monotonic(), await loader())
+                except Exception:  # noqa: BLE001 — keep serving the old copy
+                    log.warning("Could not refresh %s", key)
+                finally:
+                    self._refreshing.discard(key)
+
+            self._tasks.add(t := asyncio.create_task(refresh()))
+            t.add_done_callback(self._tasks.discard)
+        return hit[1]
+
+    async def warm(self) -> None:
+        """Called when dictation starts: load lists and open the Gemini connection while you speak."""
+        jobs = [self.terms(), self.profile_rules()]
+        if self.gemini and hasattr(self.gemini, "warm"):
+            jobs.append(self.gemini.warm())
+        await asyncio.gather(*jobs, return_exceptions=True)
 
     def invalidate(self, key: str) -> None:
         self._cache.pop(key, None)

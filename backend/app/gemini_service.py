@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import tempfile
+import time
 
+import httpx
 from google import genai
 from google.genai import types
 
@@ -21,12 +23,19 @@ INLINE_LIMIT = 15 * 1024 * 1024  # bigger files go through the File API
 class GeminiService:
     def __init__(self, api_key: str, dictation_model: str, meeting_model: str,
                  dictation_rpm: int = 10, meeting_rpm: int = 5):
-        self.client = genai.Client(api_key=api_key)
+        # Keep the connection to Google open between dictations (httpx drops idle connections after
+        # 5 s by default, so every dictation paid for a fresh DNS + TLS handshake).
+        http = httpx.AsyncClient(
+            timeout=httpx.Timeout(600, connect=15),
+            limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=600),
+        )
+        self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(httpx_async_client=http))
+        self._last_warm = 0.0
         self.dictation_model = dictation_model
         self.meeting_model = meeting_model
         self.limiters = {dictation_model: RateLimiter(dictation_rpm), meeting_model: RateLimiter(meeting_rpm)}
         self.usage = UsageCounter()
-        self._no_thinking_ok: dict[str, bool] = {}
+        self._fast_mode: dict[str, int] = {}  # model → index into _fast_configs that the model accepted
 
     # ------------------------------------------------------------------ plumbing
     async def _generate(self, model: str, contents, config: types.GenerateContentConfig,
@@ -39,18 +48,38 @@ class GeminiService:
             self.usage.hit(model)
             return await self.client.aio.models.generate_content(model=model, contents=contents, config=cfg)
 
-        if fast and self._no_thinking_ok.get(model, True):
-            fast_cfg = config.model_copy(update={"thinking_config": types.ThinkingConfig(thinking_budget=0)})
-            try:
-                resp = await with_retry(lambda: call(fast_cfg))
-                self._no_thinking_ok[model] = True
-                return resp
-            except Exception as err:  # some models refuse thinking_budget=0 → remember and fall back
-                if getattr(err, "code", None) != 400:
-                    raise
-                log.info("Model %s rejected thinking_budget=0; using default thinking", model)
-                self._no_thinking_ok[model] = False
+        if fast:
+            options = self._fast_configs(model)
+            start = self._fast_mode.get(model, 0)
+            for i in range(start, len(options)):
+                try:
+                    resp = await with_retry(lambda cfg=config.model_copy(update={"thinking_config": options[i]}): call(cfg))
+                    self._fast_mode[model] = i
+                    return resp
+                except Exception as err:  # model refuses this thinking setting → try the next one
+                    if getattr(err, "code", None) != 400:
+                        raise
+                    log.info("Model %s rejected %s; trying the next option", model, options[i])
+            self._fast_mode[model] = len(options)
         return await with_retry(lambda: call(config))
+
+    @staticmethod
+    def _fast_configs(model: str) -> list[types.ThinkingConfig]:
+        """Least-thinking settings to try, best first. Gemini 3+ uses thinking levels; 2.x uses budgets."""
+        opts = [types.ThinkingConfig(thinking_budget=0)]
+        if not model.startswith("gemini-2"):
+            opts.insert(0, types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL))
+        return opts
+
+    async def warm(self) -> None:
+        """Open the connection to Google ahead of time (called when you start dictating)."""
+        if time.monotonic() - self._last_warm < 20:
+            return
+        self._last_warm = time.monotonic()
+        try:
+            await self.client.aio.models.get(model=self.dictation_model)
+        except Exception as err:  # noqa: BLE001 — warming is best-effort
+            log.debug("warm-up failed: %s", err)
 
     # ----------------------------------------------------------------- dictation
     async def clean_dictation(self, audio: bytes, mime: str, profile: str, app: str | None,
@@ -60,6 +89,7 @@ class GeminiService:
             temperature=0.1,
         )
         contents = [types.Part.from_bytes(data=audio, mime_type=mime), "Dictation audio above. Output the final text."]
+        t0 = time.monotonic()
         try:
             resp = await self._generate(self.dictation_model, contents, cfg, fast=True)
         except Exception as err:
@@ -69,6 +99,7 @@ class GeminiService:
             else:
                 raise
         text = (resp.text or "").strip()
+        log.info("Gemini dictation: %.2fs for %d KB audio", time.monotonic() - t0, len(audio) // 1024)
         if len(text) >= 2 and text[0] == text[-1] == '"':
             text = text[1:-1].strip()
         return text

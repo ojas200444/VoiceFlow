@@ -116,6 +116,16 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         return {"ok": True, "name": s.owner_name, "timezone": s.timezone}
 
     # --------------------------------------------------------------- dictation
+    @app.post("/api/warm", dependencies=owner)
+    async def warm(request: Request, background: BackgroundTasks):
+        """Dictation just started: get the database lists and the Gemini connection ready while you talk."""
+        sv = svc(request)
+        if s.serverless:
+            await sv.warm()
+        else:
+            background.add_task(sv.warm)
+        return {"ok": True}
+
     @app.post("/api/dictate", dependencies=owner)
     async def dictate(
         background: BackgroundTasks,

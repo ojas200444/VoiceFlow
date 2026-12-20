@@ -260,3 +260,8 @@ def test_desktop_hooks():
         c.post("/api/device/open", headers=H, json={"url": "http://x/record"})
         assert d.opened == ["http://x/record"]
         assert c.get("/api/settings/info", headers=H).json()["desktop"] is True
+
+
+def test_warm_endpoint(client):
+    assert client.post("/api/warm", headers=H).json() == {"ok": True}
+    assert client.post("/api/warm").status_code == 401

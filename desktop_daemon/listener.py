@@ -200,6 +200,7 @@ class Recorder:
             self.stream.close()
             self.stream = None
         audio = np.concatenate(self.frames) if self.frames else np.zeros((0, 1), dtype="int16")
+        audio = self.trim_silence(audio, self.rate)
         buf = io.BytesIO()
         with wave.open(buf, "wb") as w:
             w.setnchannels(1)
@@ -207,6 +208,24 @@ class Recorder:
             w.setframerate(self.rate)
             w.writeframes(audio.tobytes())
         return buf.getvalue(), dur
+
+    @staticmethod
+    def trim_silence(audio: np.ndarray, rate: int, pad: float = 0.35) -> np.ndarray:
+        """Cut quiet stretches at the start and end so less audio has to be sent and processed."""
+        flat = audio.reshape(-1)
+        win = max(1, rate // 50)  # 20 ms windows
+        n = flat.size // win
+        if n < 5:
+            return audio
+        loud = np.abs(flat[: n * win].astype(np.int32)).reshape(n, win).mean(axis=1)
+        threshold = min(400.0, max(150.0, float(np.percentile(loud, 10)) * 3))
+        idx = np.nonzero(loud > threshold)[0]
+        if idx.size == 0:
+            return audio
+        keep = int(pad * rate)
+        start = max(0, idx[0] * win - keep)
+        end = min(flat.size, (idx[-1] + 1) * win + keep)
+        return audio[start:end]
 
     @staticmethod
     def is_silent(wav: bytes) -> bool:
@@ -346,6 +365,7 @@ class App:
             return
         self.state = "holding"
         self._set_icon("recording")
+        threading.Thread(target=self._warm, daemon=True).start()
         timer = threading.Timer(self.cfg["max_seconds"], self._timeout)
         timer.daemon = True
         timer.start()
@@ -393,6 +413,13 @@ class App:
         self._set_icon("idle")
 
     # -------------------------------------------------------------- network
+    def _warm(self):
+        """Tell the backend we've started talking so it can get Gemini ready in the meantime."""
+        try:
+            requests.post(f"{self.cfg['backend_url']}/api/warm", headers=self.session.headers, timeout=5)
+        except Exception:  # noqa: BLE001 — purely an optimisation
+            pass
+
     def _process(self, wav: bytes, dur: float, app: str | None, title: str | None):
         try:
             if dur < 0.4 or Recorder.is_silent(wav):
