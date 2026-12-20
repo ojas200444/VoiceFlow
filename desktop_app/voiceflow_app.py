@@ -17,6 +17,7 @@ import logging
 import os
 import platform
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -64,6 +65,17 @@ logging.basicConfig(
 )
 log = logging.getLogger("voiceflow.app")
 
+def _ssl_context() -> ssl.SSLContext:
+    """Packaged apps don't see the system's certificate store, so use certifi's bundle."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # noqa: BLE001
+        return ssl.create_default_context()
+
+
+SSL_CONTEXT = _ssl_context()
+
 DEVICE_DEFAULTS = {
     "hotkey": "ctrl" if IS_MAC else "ctrl_r",
     "tap_to_toggle": True,
@@ -106,7 +118,7 @@ def fetch_device_config(web_url: str, key: str) -> dict:
         web_url = "https://" + web_url
     req = urllib.request.Request(f"{web_url}/api/device-config", headers={"Authorization": f"Bearer {key.strip()}"})
     try:
-        with urllib.request.urlopen(req, timeout=90) as r:  # long timeout: the website may be waking up
+        with urllib.request.urlopen(req, timeout=90, context=SSL_CONTEXT) as r:  # the site may be waking up
             cfg = json.loads(r.read().decode())
     except urllib.error.HTTPError as err:
         if err.code == 401:
@@ -115,7 +127,9 @@ def fetch_device_config(web_url: str, key: str) -> dict:
             raise ValueError("That address doesn't look like a VoiceFlow website (or it needs updating).") from err
         raise ValueError(f"The website answered with an error ({err.code}).") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise ValueError(f"Couldn't reach {web_url}. Check the address and your internet connection.") from err
+        log.warning("Pairing with %s failed: %r", web_url, err)
+        reason = getattr(err, "reason", err)
+        raise ValueError(f"Couldn't reach {web_url}. Check the address and your internet connection. ({reason})") from err
     if not cfg.get("supabase_url") or not cfg.get("gemini_api_key"):
         raise ValueError("The website isn't fully set up yet (Supabase or Gemini keys are missing there).")
     cfg["web_url"] = web_url
@@ -464,6 +478,10 @@ def selftest() -> int:
             __import__(mod)
         except Exception as err:  # noqa: BLE001
             problems.append(f"{mod}: {err}")
+    try:  # secure connections must work in the packaged app (certificate bundle present)
+        urllib.request.urlopen("https://api.github.com", timeout=20, context=SSL_CONTEXT).close()
+    except Exception as err:  # noqa: BLE001
+        problems.append(f"https: {err}")
     web = resource_dir() / ("web" if getattr(sys, "frozen", False) else "frontend/dist") / "index.html"
     if not web.exists():
         problems.append(f"dashboard missing at {web}")
