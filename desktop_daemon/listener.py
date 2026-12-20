@@ -33,6 +33,32 @@ HERE = Path(__file__).resolve().parent
 DATA_DIR = Path.home() / ".voiceflow"
 DATA_DIR.mkdir(exist_ok=True)
 
+def _mac_read_keyboard_layout_on_main_thread() -> None:
+    """pynput asks macOS for the keyboard layout (TSMGetInputSourceProperty) inside its listener
+    thread. Recent macOS versions kill any app that does that off the main thread
+    ("quit unexpectedly", EXC_BREAKPOINT). Read it once here — this module is imported on the
+    main thread — and give pynput that copy instead. It's plain data (keyboard type + a copy of
+    the layout bytes), so reusing it from another thread is safe."""
+    if not IS_MAC:
+        return
+    import contextlib
+
+    import pynput._util.darwin as util
+    import pynput.keyboard._darwin as kb_darwin
+
+    with util.keycode_context() as ctx:
+        cached = ctx
+
+    @contextlib.contextmanager
+    def cached_context():
+        yield cached
+
+    util.keycode_context = cached_context
+    kb_darwin.keycode_context = cached_context
+
+
+_mac_read_keyboard_layout_on_main_thread()
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
