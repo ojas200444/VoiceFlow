@@ -518,7 +518,9 @@ def selftest() -> int:
         except Exception as err:  # noqa: BLE001
             problems.append(f"{mod}: {err}")
     try:  # secure connections must work in the packaged app (certificate bundle present)
-        urllib.request.urlopen("https://api.github.com", timeout=20, context=SSL_CONTEXT).close()
+        urllib.request.urlopen("https://github.com", timeout=20, context=SSL_CONTEXT).close()
+    except urllib.error.HTTPError:
+        pass  # the server answered, so the secure connection itself worked
     except Exception as err:  # noqa: BLE001
         problems.append(f"https: {err}")
     web = resource_dir() / ("web" if getattr(sys, "frozen", False) else "frontend/dist") / "index.html"
