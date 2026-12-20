@@ -6,7 +6,7 @@ __pycache__/
 .ruff_cache/
 .env
 *.log
-public/
+web/
 desktop_app/build/
 desktop_app/dist/
 *.spec.bak
