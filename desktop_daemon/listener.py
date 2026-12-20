@@ -473,9 +473,15 @@ class App:
         except Exception as err:  # noqa: BLE001
             log.warning("Floating indicator unavailable: %s", err)
 
+    def prepare_listener(self) -> None:
+        """Create the key listener. macOS: must run on the MAIN thread — pynput reads the keyboard
+        layout here, and recent macOS versions kill apps that do that from a background thread."""
+        if getattr(self, "keyboard_listener", None) is None:
+            opts = {"darwin_intercept": self.mac_intercept} if IS_MAC else {}
+            self.keyboard_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **opts)
+
     def start_listening(self) -> None:
-        opts = {"darwin_intercept": self.mac_intercept} if IS_MAC else {}
-        self.keyboard_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **opts)
+        self.prepare_listener()
         self.keyboard_listener.start()
         self._check_backend()
         verb = "Tap" if self.cfg["tap_to_toggle"] else "Hold"

@@ -68,6 +68,12 @@ logging.basicConfig(
 )
 log = logging.getLogger("voiceflow.app")
 
+try:  # if VoiceFlow ever crashes, leave a trace in the log folder
+    import faulthandler
+    faulthandler.enable(open(data_dir() / "crash.log", "a", encoding="utf-8"))  # noqa: SIM115
+except Exception:  # noqa: BLE001
+    pass
+
 def _ssl_context() -> ssl.SSLContext:
     """Packaged apps don't see the system's certificate store, so use certifi's bundle."""
     try:
@@ -252,7 +258,9 @@ class DesktopApp:
         cfg = dict(L.DEFAULTS)
         cfg.update(self._engine_cfg())
         self.engine = L.App(cfg)
-        self.engine.create_overlay()  # macOS: must happen on the main thread, before the UI loop
+        # macOS: both must be created on the main thread, before the UI loop starts
+        self.engine.create_overlay()
+        self.engine.prepare_listener()
 
     # -- embedded backend --------------------------------------------------------
     def start_backend(self) -> None:
@@ -328,11 +336,16 @@ class DesktopApp:
             self.tray = None
 
     def _refresh_tray(self) -> None:
-        if self.tray:
-            try:
+        if not self.tray:
+            return
+        try:
+            if IS_MAC:  # AppKit menus may only be touched on the main thread
+                from PyObjCTools import AppHelper
+                AppHelper.callAfter(self.tray.update_menu)
+            else:
                 self.tray.update_menu()
-            except Exception:  # noqa: BLE001
-                pass
+        except Exception:  # noqa: BLE001
+            pass
 
     def _toggle_pause(self, *_):
         if self.engine:
@@ -381,12 +394,8 @@ class DesktopApp:
         if IS_WIN:
             self.engine.icon = self.tray  # tray icon colour follows recording state (AppKit needs main thread)
         self.engine.start_listening()
-        if IS_MAC and mac_accessibility_ok(prompt=True) is False:
-            log.warning("Accessibility permission missing — macOS will show a prompt")
         self.window.load_url(self.dashboard_url())
         self._refresh_tray()
-        self.updater.start()
-        threading.Thread(target=self._install_when_idle, daemon=True, name="update-idle").start()
 
     def _install_when_idle(self) -> None:
         """Install a downloaded update once you're not using VoiceFlow: window hidden, no dictation."""
@@ -414,6 +423,11 @@ class DesktopApp:
         set_launch_at_login(self.store.data["device"]["launch_at_login"])
         self.make_engine()
         self.make_tray()
+        if IS_MAC and mac_accessibility_ok(prompt=True) is False:  # main thread: shows macOS's prompt
+            log.warning("Accessibility permission missing — macOS will show a prompt")
+        # Start updates first, so even a version that fails later can still fetch its fix.
+        self.updater.start()
+        threading.Thread(target=self._install_when_idle, daemon=True, name="update-idle").start()
 
         api = SetupApi(self)
         self.window = webview.create_window(
