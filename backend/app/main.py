@@ -1,6 +1,7 @@
 """VoiceFlow backend — REST API, Instinct feed, MCP server and (optionally) the built dashboard."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from .auth import require_instinct, require_owner
 from .config import Settings, get_settings
 from .db import Repo, today
 from .gemini_service import GeminiService
+from .ratelimit import BUSY_MESSAGE, friendly_error
 from .services import Services
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -40,7 +42,8 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         if r is None and s.supabase_url and s.supabase_service_role_key:
             r = await Repo.connect(s.supabase_url, s.supabase_service_role_key)
         if g is None and s.gemini_api_key:
-            g = GeminiService(s.gemini_api_key, s.dictation_model, s.meeting_model, s.dictation_rpm, s.meeting_rpm)
+            g = GeminiService(s.gemini_api_key, s.dictation_model, s.meeting_model, s.dictation_rpm, s.meeting_rpm,
+                              [m.strip() for m in s.meeting_fallback_models.split(",") if m.strip()])
         app.state.repo = r
         app.state.svc = Services(r, g, s.timezone, s.owner_name) if r else None
         if app.state.svc:
@@ -206,7 +209,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
     @app.post("/api/meetings/{id}/process", dependencies=owner)
     async def process_meeting(id: str, request: Request):
         """Transcribe + write minutes. Takes up to a few minutes; the dashboard polls meanwhile."""
-        return await _run_pipeline(svc(request), id)
+        return await _run_pipeline(svc(request), id, auto_retry=not s.serverless)
 
     @app.post("/api/meetings/{id}/retry", dependencies=owner)
     async def retry(id: str, request: Request, background: BackgroundTasks):
@@ -220,7 +223,8 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         if s.serverless:
             await _run_pipeline(sv, id)
         else:
-            background.add_task(_run_pipeline, sv, id)
+            _retry_count.pop(id, None)  # a manual retry starts the automatic attempts afresh
+            background.add_task(_run_pipeline, sv, id, auto_retry=True)
         return {"ok": True}
 
     @app.post("/api/meetings", dependencies=owner)
@@ -255,7 +259,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         row = await sv.repo.update_meeting(row["id"], {"audio_path": path, "status": "processing"}) or row
         if s.serverless:
             return await _run_pipeline(sv, row["id"])
-        background.add_task(_run_pipeline, sv, row["id"])
+        background.add_task(_run_pipeline, sv, row["id"], auto_retry=True)
         return row
 
     @app.get("/api/meetings/{id}", dependencies=owner)
@@ -563,7 +567,7 @@ def _meeting_row(body: dict) -> dict:
     }
 
 
-async def _run_pipeline(sv: Services, meeting_id: str) -> dict:
+async def _run_pipeline(sv: Services, meeting_id: str, auto_retry: bool = False) -> dict:
     """Transcript (from the stored recording) → minutes. Safe to call again after a failure."""
     m = await sv.repo.get_meeting(meeting_id)
     if not m:
@@ -574,7 +578,7 @@ async def _run_pipeline(sv: Services, meeting_id: str) -> dict:
         try:
             await sv.build_mom(meeting_id)
         except Exception as err:  # noqa: BLE001
-            await sv.repo.update_meeting(meeting_id, {"status": "failed", "error": str(err)[:500]})
+            await sv.repo.update_meeting(meeting_id, {"status": "failed", "error": friendly_error(err)})
     elif not path:
         await sv.repo.update_meeting(meeting_id, {"status": "failed", "error": "The recording never arrived. Please record again."})
     else:
@@ -591,7 +595,42 @@ async def _run_pipeline(sv: Services, meeting_id: str) -> dict:
                 await sv.repo.update_meeting(meeting_id, {"audio_path": None})
             except Exception:  # noqa: BLE001
                 log.warning("Could not delete processed recording %s", path)
-    return await sv.repo.get_meeting(meeting_id) or {}
+    done = await sv.repo.get_meeting(meeting_id) or {}
+    if auto_retry:
+        done = await _maybe_schedule_retry(sv, done)
+    return done
+
+
+AUTO_RETRY_MINUTES = (3, 10, 30)
+_retry_count: dict[str, int] = {}
+_retry_tasks: set[asyncio.Task] = set()
+
+
+async def _maybe_schedule_retry(sv: Services, m: dict) -> dict:
+    """On the desktop app (always running), retry a meeting by itself when Gemini was just busy."""
+    mid = m.get("id", "")
+    if m.get("status") != "failed" or not str(m.get("error") or "").startswith(BUSY_MESSAGE):
+        _retry_count.pop(mid, None)
+        return m
+    n = _retry_count.get(mid, 0)
+    if n >= len(AUTO_RETRY_MINUTES):
+        _retry_count.pop(mid, None)
+        return m
+    _retry_count[mid] = n + 1
+    wait = AUTO_RETRY_MINUTES[n]
+    note = f"{BUSY_MESSAGE} Your recording is saved — VoiceFlow will try again by itself in {wait} minutes."
+    m = await sv.repo.update_meeting(mid, {"error": note}) or m
+
+    async def later():
+        await asyncio.sleep(wait * 60)
+        cur = await sv.repo.get_meeting(mid)
+        if cur and cur.get("status") == "failed":  # not already retried by hand
+            log.info("Auto-retrying meeting %s (attempt %d)", mid, n + 1)
+            await _run_pipeline(sv, mid, auto_retry=True)
+
+    _retry_tasks.add(t := asyncio.create_task(later()))
+    t.add_done_callback(_retry_tasks.discard)
+    return m
 
 
 app = create_app()

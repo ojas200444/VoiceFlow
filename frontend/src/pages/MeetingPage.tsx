@@ -30,11 +30,13 @@ export default function MeetingPage() {
     api<Template[]>('/api/templates').then(setTemplates).catch(() => {})
   }, [load])
 
+  // Keep checking while it works — and while an automatic retry is scheduled after Gemini was busy.
+  const autoRetrying = m?.status === 'failed' && /by itself/.test(m?.error ?? '')
   useEffect(() => {
-    if (m?.status !== 'processing' && m?.status !== 'uploading') return
-    const t = setInterval(load, 4000)
+    if (m?.status !== 'processing' && m?.status !== 'uploading' && !autoRetrying) return
+    const t = setInterval(load, autoRetrying ? 30000 : 4000)
     return () => clearInterval(t)
-  }, [m?.status, load])
+  }, [m?.status, autoRetrying, load])
 
   async function patch(body: Partial<Meeting>) {
     try {

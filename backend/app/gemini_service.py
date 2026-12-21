@@ -13,7 +13,7 @@ from google import genai
 from google.genai import types
 
 from . import prompts
-from .ratelimit import RateLimiter, UsageCounter, is_daily_quota_error, with_retry
+from .ratelimit import RateLimiter, UsageCounter, is_daily_quota_error, is_overloaded, with_retry
 
 log = logging.getLogger("voiceflow.gemini")
 
@@ -22,7 +22,7 @@ INLINE_LIMIT = 15 * 1024 * 1024  # bigger files go through the File API
 
 class GeminiService:
     def __init__(self, api_key: str, dictation_model: str, meeting_model: str,
-                 dictation_rpm: int = 10, meeting_rpm: int = 5):
+                 dictation_rpm: int = 10, meeting_rpm: int = 5, fallback_models: list[str] | None = None):
         # Keep the connection to Google open between dictations (httpx drops idle connections after
         # 5 s by default, so every dictation paid for a fresh DNS + TLS handshake).
         http = httpx.AsyncClient(
@@ -33,13 +33,30 @@ class GeminiService:
         self._last_warm = 0.0
         self.dictation_model = dictation_model
         self.meeting_model = meeting_model
+        # Tried in order when the meeting model is overloaded or out of quota.
+        self.meeting_models = [meeting_model] + [
+            m for m in (fallback_models if fallback_models is not None else [dictation_model]) if m != meeting_model]
         self.limiters = {dictation_model: RateLimiter(dictation_rpm), meeting_model: RateLimiter(meeting_rpm)}
         self.usage = UsageCounter()
         self._fast_mode: dict[str, int] = {}  # model → index into _fast_configs that the model accepted
 
     # ------------------------------------------------------------------ plumbing
+    async def _generate_meeting(self, contents, config: types.GenerateContentConfig,
+                                fast: bool = False) -> types.GenerateContentResponse:
+        """Meeting calls: patient retries, then the backup model(s) if Google is overloaded."""
+        for i, model in enumerate(self.meeting_models):
+            try:
+                return await self._generate(model, contents, config, fast=fast, attempts=5)
+            except Exception as err:
+                last = i == len(self.meeting_models) - 1
+                if last or not (is_overloaded(err) or is_daily_quota_error(err)):
+                    raise
+                log.warning("%s unavailable (%s); trying %s", model, getattr(err, "code", err),
+                            self.meeting_models[i + 1])
+        raise RuntimeError("unreachable")
+
     async def _generate(self, model: str, contents, config: types.GenerateContentConfig,
-                        fast: bool = False) -> types.GenerateContentResponse:
+                        fast: bool = False, attempts: int = 4) -> types.GenerateContentResponse:
         """Rate-limited, retried generate_content. `fast` turns thinking off when the model allows it."""
         limiter = self.limiters.setdefault(model, RateLimiter(5))
 
@@ -53,7 +70,8 @@ class GeminiService:
             start = self._fast_mode.get(model, 0)
             for i in range(start, len(options)):
                 try:
-                    resp = await with_retry(lambda cfg=config.model_copy(update={"thinking_config": options[i]}): call(cfg))
+                    cfg_i = config.model_copy(update={"thinking_config": options[i]})
+                    resp = await with_retry(lambda c=cfg_i: call(c), attempts=attempts)
                     self._fast_mode[model] = i
                     return resp
                 except Exception as err:  # model refuses this thinking setting → try the next one
@@ -61,7 +79,7 @@ class GeminiService:
                         raise
                     log.info("Model %s rejected %s; trying the next option", model, options[i])
             self._fast_mode[model] = len(options)
-        return await with_retry(lambda: call(config))
+        return await with_retry(lambda: call(config), attempts=attempts)
 
     @staticmethod
     def _fast_configs(model: str) -> list[types.ThinkingConfig]:
@@ -133,7 +151,7 @@ class GeminiService:
         try:
             cfg = types.GenerateContentConfig(temperature=0.1, max_output_tokens=65536)
             prompt = prompts.transcript_prompt(attendees, owner_name, bookmarks, terms)
-            resp = await self._generate(self.meeting_model, [part, prompt], cfg, fast=True)
+            resp = await self._generate_meeting([part, prompt], cfg, fast=True)
             return (resp.text or "").strip()
         finally:
             if file_name:
@@ -150,7 +168,7 @@ class GeminiService:
             response_json_schema=prompts.MOM_SCHEMA,
         )
         prompt = prompts.mom_prompt(title, date_str, duration, template, transcript, bookmarks)
-        resp = await self._generate(self.meeting_model, prompt, cfg)
+        resp = await self._generate_meeting(prompt, cfg)
         return json.loads(resp.text or "{}")
 
     # ---------------------------------------------------------------- ad-hoc ask

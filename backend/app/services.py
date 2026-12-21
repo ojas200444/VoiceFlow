@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from . import prompts
 from .db import Repo, day_bounds
 from .gemini_service import GeminiService
+from .ratelimit import friendly_error
 
 log = logging.getLogger("voiceflow")
 
@@ -107,7 +108,7 @@ class Services:
             return True
         except Exception as err:  # noqa: BLE001
             log.exception("Meeting %s failed", meeting_id)
-            await self.repo.update_meeting(meeting_id, {"status": "failed", "error": str(err)[:500]})
+            await self.repo.update_meeting(meeting_id, {"status": "failed", "error": friendly_error(err)})
             return False
 
     async def build_mom(self, meeting_id: str, template_slug: str | None = None) -> dict:

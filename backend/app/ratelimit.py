@@ -67,6 +67,25 @@ def _suggested_delay(err: Exception) -> float | None:
     return float(m.group(1)) if m else None
 
 
+BUSY_MESSAGE = "Google's Gemini servers were too busy to process this."
+
+
+def is_overloaded(err: Exception) -> bool:
+    """Temporary trouble on Google's side (overloaded / unavailable / per-minute limit)."""
+    code = _status(err)
+    s = str(err)
+    return (code in (500, 502, 503, 504) or (code == 429 and not is_daily_quota_error(err))
+            or "UNAVAILABLE" in s or "overloaded" in s.lower())
+
+
+def friendly_error(err: Exception) -> str:
+    if is_overloaded(err):
+        return BUSY_MESSAGE + " Your recording is saved."
+    if is_daily_quota_error(err):
+        return "Today's free Gemini limit is used up. Your recording is saved — tap Try again tomorrow."
+    return str(err)[:500]
+
+
 def is_daily_quota_error(err: Exception) -> bool:
     s = str(err).lower()
     return _status(err) == 429 and ("perday" in s or "per day" in s or "requests_per_day" in s)

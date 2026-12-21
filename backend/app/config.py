@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     # Pin a specific ID (e.g. gemini-3.5-flash-lite) here if you prefer.
     dictation_model: str = "gemini-3.5-flash-lite"
     meeting_model: str = "gemini-3.8-flash"
+    # Backup model(s) for meetings when the main one is overloaded (comma-separated).
+    meeting_fallback_models: str = "gemini-3.5-flash-lite"
     dictation_rpm: int = 10           # stay under your free-tier per-minute quota
     meeting_rpm: int = 5
 

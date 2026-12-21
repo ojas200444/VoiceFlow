@@ -265,3 +265,49 @@ def test_desktop_hooks():
 def test_warm_endpoint(client):
     assert client.post("/api/warm", headers=H).json() == {"ok": True}
     assert client.post("/api/warm").status_code == 401
+
+
+def test_meeting_falls_back_when_model_busy():
+    from app.gemini_service import GeminiService
+    from google.genai import errors
+
+    g = GeminiService("x", "lite", "big")
+    calls = []
+
+    async def fake(model, contents, config, fast=False, attempts=4):
+        calls.append(model)
+        if model == "big":
+            raise errors.ServerError(503, {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}})
+        return type("R", (), {"text": "[00:00:01] A: hi"})()
+
+    g._generate = fake
+    out = asyncio.run(g.transcribe_meeting(b"x" * 10, "audio/webm", [], "Agam", [], []))
+    assert out == "[00:00:01] A: hi" and calls == ["big", "lite"]
+
+
+def test_busy_error_is_friendly():
+    from app.ratelimit import BUSY_MESSAGE, friendly_error
+    from google.genai import errors
+
+    err = errors.ServerError(503, {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}})
+    assert friendly_error(err).startswith(BUSY_MESSAGE)
+
+
+def test_busy_meeting_schedules_auto_retry(client):
+    from google.genai import errors
+
+    from app import main as main_mod
+
+    async def busy(*a, **k):
+        raise errors.ServerError(503, {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}})
+
+    client.gem.transcribe_meeting = busy
+    r = client.post("/api/meetings/start", headers=H, json={"title": "Long", "duration": 3300, "mime": "audio/webm"})
+    mid = r.json()["meeting"]["id"]
+    client.repo.files[r.json()["meeting"]["audio_path"]] = b"audio" * 1000
+    m = client.post(f"/api/meetings/{mid}/process", headers=H).json()
+    assert m["status"] == "failed" and "by itself in 3 minutes" in m["error"]
+    assert main_mod._retry_count[mid] == 1 and main_mod._retry_tasks
+    assert client.get(f"/api/meetings/{mid}", headers=H).json()["can_retry"]
+    for t in list(main_mod._retry_tasks):
+        t.cancel()
