@@ -311,3 +311,18 @@ def test_busy_meeting_schedules_auto_retry(client):
     assert client.get(f"/api/meetings/{mid}", headers=H).json()["can_retry"]
     for t in list(main_mod._retry_tasks):
         t.cancel()
+
+
+def test_interrupted_meeting_resumes_and_reports_stalled(client):
+    from app import main as main_mod
+
+    r = client.post("/api/meetings/start", headers=H, json={"title": "Cut off", "duration": 3300, "mime": "audio/webm"})
+    mid = r.json()["meeting"]["id"]
+    old = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 3600, timezone.utc).isoformat()
+    asyncio.run(client.repo.update_meeting(mid, {"status": "processing", "diarized_transcript": "[00:00:01] A: hi",
+                                                 "created_at": old}))
+    m = client.get(f"/api/meetings/{mid}", headers=H).json()
+    assert m["status"] == "processing" and m["stalled"] is True       # nothing is working on it
+    asyncio.run(main_mod._resume_interrupted(client.app.state.svc))   # what app start-up does
+    m = client.get(f"/api/meetings/{mid}", headers=H).json()
+    assert m["status"] == "completed" and not main_mod.pipelines_running()

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +51,13 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             mcp_server.bind(app.state.svc)
         else:
             log.warning("Supabase is not configured — set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY")
+        resume = None
+        if app.state.svc and not s.serverless:
+            resume = asyncio.create_task(_resume_interrupted(app.state.svc))
         async with mcp_http.lifespan(app):
             yield
+        if resume and not resume.done():
+            resume.cancel()
 
     app = FastAPI(title="VoiceFlow", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.add_middleware(
@@ -269,6 +275,8 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             raise HTTPException(404, "Meeting not found")
         path = m.get("audio_path") or ""
         m["can_retry"] = bool(path or m.get("diarized_transcript"))
+        # On the app we know what's running; "processing" with nothing running means it was cut off.
+        m["stalled"] = (not s.serverless and m.get("status") == "processing" and id not in ACTIVE_PIPELINES)
         m["has_recording"] = ".keep." in path
         return m
 
@@ -567,8 +575,40 @@ def _meeting_row(body: dict) -> dict:
     }
 
 
+ACTIVE_PIPELINES: set[str] = set()
+
+
+def pipelines_running() -> bool:
+    """True while a meeting is being transcribed or summarised (the app won't update mid-way)."""
+    return bool(ACTIVE_PIPELINES)
+
+
 async def _run_pipeline(sv: Services, meeting_id: str, auto_retry: bool = False) -> dict:
     """Transcript (from the stored recording) → minutes. Safe to call again after a failure."""
+    ACTIVE_PIPELINES.add(meeting_id)
+    try:
+        return await _pipeline(sv, meeting_id, auto_retry)
+    finally:
+        ACTIVE_PIPELINES.discard(meeting_id)
+
+
+async def _resume_interrupted(sv: Services) -> None:
+    """Desktop app start-up: finish meetings that were cut off (app quit or updated mid-way)."""
+    try:
+        now = datetime.now(UTC)
+        rows = await sv.repo.list_meetings((now - timedelta(days=7)).isoformat(), (now + timedelta(days=1)).isoformat())
+    except Exception:  # noqa: BLE001
+        log.warning("Could not check for interrupted meetings")
+        return
+    for m in rows:
+        # Skip very new ones: the website may still be working on a meeting recorded there.
+        recent = datetime.fromisoformat(m["created_at"]) > now - timedelta(minutes=10)
+        if m.get("status") == "processing" and m["id"] not in ACTIVE_PIPELINES and not recent:
+            log.info("Resuming interrupted meeting %s", m["id"])
+            await _run_pipeline(sv, m["id"], auto_retry=True)
+
+
+async def _pipeline(sv: Services, meeting_id: str, auto_retry: bool) -> dict:
     m = await sv.repo.get_meeting(meeting_id)
     if not m:
         raise HTTPException(404, "Meeting not found")

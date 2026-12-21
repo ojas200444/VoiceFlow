@@ -397,13 +397,22 @@ class DesktopApp:
         self.window.load_url(self.dashboard_url())
         self._refresh_tray()
 
+    @staticmethod
+    def _meeting_in_progress() -> bool:
+        try:
+            from app.main import pipelines_running
+            return pipelines_running()
+        except Exception:  # noqa: BLE001
+            return False
+
     def _install_when_idle(self) -> None:
         """Install a downloaded update once you're not using VoiceFlow: window hidden, no dictation."""
         quiet_since = None
         while not self.quitting:
             time.sleep(30)
             idle = (self.updater.ready and not self.window_visible
-                    and (not self.engine or self.engine.state == "idle"))
+                    and (not self.engine or self.engine.state == "idle")
+                    and not self._meeting_in_progress())
             if not idle:
                 quiet_since = None
                 continue

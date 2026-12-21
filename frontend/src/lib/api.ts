@@ -107,6 +107,7 @@ export interface Meeting {
   status: 'recording' | 'uploading' | 'processing' | 'completed' | 'failed'
   error?: string | null
   can_retry?: boolean
+  stalled?: boolean
   has_recording?: boolean
 }
 

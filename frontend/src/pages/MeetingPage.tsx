@@ -81,7 +81,10 @@ export default function MeetingPage() {
         <Card className="flex flex-col items-center px-6 py-16 text-center">
           <Loader2 className="size-8 animate-spin text-accent-500" />
           <p className="mt-4 font-medium">{m.diarized_transcript ? 'Writing the minutes…' : 'Transcribing and identifying speakers…'}</p>
-          <p className="mt-1 text-sm text-stone-500">This usually takes under a minute. You can leave this page — it keeps going.</p>
+          <p className="mt-1 text-sm text-stone-500">
+            Long meetings can take a few minutes. You can leave this page — it keeps going.
+          </p>
+          {m.stalled && <Resume m={m} onRetried={load} />}
         </Card>
       ) : m.status === 'failed' ? (
         <Failed m={m} onRetried={load} />
@@ -156,6 +159,35 @@ function AudioLink({ id }: { id: string }) {
     <a href={url} target="_blank" rel="noreferrer" className="flex items-center gap-1 hover:text-stone-900">
       <Download className="size-3.5" /> Recording
     </a>
+  )
+}
+
+// The app restarted (e.g. an update) while this meeting was being processed.
+function Resume({ m, onRetried }: { m: Meeting; onRetried: () => void }) {
+  const toast = useToast()
+  const [busy, setBusy] = useState(false)
+  return (
+    <div className="mt-6 flex flex-col items-center gap-2">
+      <p className="text-xs text-stone-400">Looks like this was interrupted.</p>
+      <Button
+        variant="primary"
+        loading={busy}
+        icon={<RefreshCw className="size-4" />}
+        onClick={async () => {
+          setBusy(true)
+          try {
+            await api(`/api/meetings/${m.id}/retry`, { method: 'POST' })
+            onRetried()
+          } catch (e) {
+            toast((e as Error).message, 'error')
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        Continue processing
+      </Button>
+    </div>
   )
 }
 
