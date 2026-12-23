@@ -279,6 +279,9 @@ def matches(pressed: set[str], combo: set[str]) -> bool:
     return True
 
 
+TAP_DISABLED = (0xFFFFFFFE, 0xFFFFFFFF)  # macOS: kCGEventTapDisabledByTimeout / ByUserInput
+
+
 class LiveStream:
     """Sends microphone audio to the backend while you talk (live dictation).
 
@@ -384,6 +387,8 @@ class App:
         self.cancelled = False
         self.context: tuple[str | None, str | None] = (None, None)
         self.live: LiveStream | None = None
+        self._keyq: queue.Queue | None = None
+        self.keyboard_listener = None
         self.enabled = True
         self.icon = None
         self.error_until = 0.0
@@ -391,26 +396,74 @@ class App:
         self.session.headers["Authorization"] = f"Bearer {cfg['access_token']}"
 
     # ----------------------------------------------------------- key events
+    # Key callbacks come straight from the operating system's keyboard hook. They must return
+    # almost instantly: macOS switches the hook off for good if one takes about a second (and
+    # Windows quietly removes it), which is why VoiceFlow used to stop reacting after sitting
+    # idle — waking the microphone is slow. So callbacks only queue the key; a worker thread
+    # does the actual work (start recording, etc.).
     def on_press(self, key):
-        self._key_down(key_name(key))
+        self._dispatch(self._key_down, key_name(key))
 
     def on_release(self, key):
-        self._key_up(key_name(key))
+        self._dispatch(self._key_up, key_name(key))
+
+    def _dispatch(self, fn, name: str) -> None:
+        if self._keyq is not None:
+            self._keyq.put((fn, name))
+        else:  # tests / not started yet: run inline
+            fn(name)
+
+    def _key_worker(self) -> None:
+        while True:
+            fn, name = self._keyq.get()
+            try:
+                fn(name)
+            except Exception:  # noqa: BLE001 — never let one bad key stop the hotkey
+                log.exception("Key handling failed")
+
+    def _fn_down(self, _name: str = "fn") -> None:
+        if "fn" not in self.pressed:
+            self._key_down("fn")
 
     def mac_intercept(self, event_type, event):
-        """pynput can't report the Fn/Globe key itself, so read it from the raw macOS event."""
+        """Runs inside macOS's keyboard hook: notice Fn/Globe (pynput can't) and keep the hook alive."""
         try:
             import Quartz  # type: ignore
+            if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
+                self._reenable_tap("macOS paused the keyboard hook")
+                return event
             if (event_type == Quartz.kCGEventFlagsChanged
                     and Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode) == 63):
                 if Quartz.CGEventGetFlags(event) & Quartz.kCGEventFlagMaskSecondaryFn:
-                    if "fn" not in self.pressed:
-                        self._key_down("fn")
+                    self._dispatch(self._fn_down, "fn")
                 else:
-                    self._key_up("fn")
+                    self._dispatch(self._key_up, "fn")
         except Exception as err:  # noqa: BLE001
             log.debug("fn detection failed: %s", err)
         return event
+
+    def _reenable_tap(self, why: str) -> None:
+        tap = getattr(self.keyboard_listener, "_vf_tap", None) if self.keyboard_listener else None
+        if tap is None:
+            return
+        try:
+            import Quartz  # type: ignore
+            Quartz.CGEventTapEnable(tap, True)
+            log.warning("%s — switched it back on", why)
+        except Exception as err:  # noqa: BLE001
+            log.error("Could not re-enable the keyboard hook: %s", err)
+
+    def _tap_watchdog(self) -> None:
+        """macOS: every few seconds, make sure the keyboard hook is still on (sleep/wake, secure input…)."""
+        import Quartz  # type: ignore
+        while True:
+            time.sleep(3)
+            tap = getattr(self.keyboard_listener, "_vf_tap", None)
+            try:
+                if tap is not None and not Quartz.CGEventTapIsEnabled(tap):
+                    self._reenable_tap("The keyboard hook was off")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _key_down(self, name: str):
         if name == "vk63":
@@ -647,11 +700,38 @@ class App:
         layout here, and recent macOS versions kill apps that do that from a background thread."""
         if getattr(self, "keyboard_listener", None) is None:
             opts = {"darwin_intercept": self.mac_intercept} if IS_MAC else {}
-            self.keyboard_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **opts)
+            lst = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **opts)
+            if IS_MAC and hasattr(lst, "_create_event_tap"):
+                create = lst._create_event_tap
+
+                def create_and_remember():  # keep a handle so we can switch the hook back on
+                    tap = create()
+                    lst._vf_tap = tap
+                    return tap
+                lst._create_event_tap = create_and_remember
+            if hasattr(lst, "_handle_message"):
+                handle = lst._handle_message
+
+                def handle_safely(*args):
+                    # pynput stops listening FOR GOOD if anything raises in here — e.g. on the
+                    # "hook disabled" notice macOS sends, which isn't a key at all.
+                    if len(args) > 1 and args[1] in TAP_DISABLED:
+                        return
+                    try:
+                        handle(*args)
+                    except Exception as err:  # noqa: BLE001
+                        log.debug("Ignored keyboard event: %s", err)
+                lst._handle_message = handle_safely
+            self.keyboard_listener = lst
 
     def start_listening(self) -> None:
         self.prepare_listener()
+        if self._keyq is None:
+            self._keyq = queue.Queue()
+            threading.Thread(target=self._key_worker, daemon=True, name="keys").start()
         self.keyboard_listener.start()
+        if IS_MAC:
+            threading.Thread(target=self._tap_watchdog, daemon=True, name="tap-watchdog").start()
         self._check_backend()
         verb = "Tap" if self.cfg["tap_to_toggle"] else "Hold"
         log.info("Ready. %s %s to dictate.", verb, self.hotkey_label())

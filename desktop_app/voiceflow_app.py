@@ -96,6 +96,17 @@ DEVICE_DEFAULTS = {
 }
 
 
+def _is_app_quit() -> bool:
+    """True when the window is closing because the whole app was asked to quit (macOS Cmd+Q,
+    Dock → Quit, menu → Quit) rather than the window's close button, which only hides it."""
+    f = sys._getframe(1)
+    while f is not None:
+        if f.f_code.co_name == "applicationShouldTerminate_":
+            return True
+        f = f.f_back
+    return False
+
+
 # ------------------------------------------------------------------ settings
 class Store:
     def __init__(self) -> None:
@@ -360,21 +371,25 @@ class DesktopApp:
         self.quit()
 
     def quit(self) -> None:
+        """Quit right away. (Closing the window or tray politely could wait on the main thread —
+        which is what Quit was itself running on — so VoiceFlow used to hang instead of quitting.)"""
         self.quitting = True
+        threading.Timer(1.5, lambda: os._exit(0)).start()  # never hang, whatever happens below
         try:
             if self.engine and getattr(self.engine, "keyboard_listener", None):
                 self.engine.keyboard_listener.stop()
-            if self.tray:
-                self.tray.stop()
-        finally:
-            if self.window:
-                self.window.destroy()
-            os._exit(0)
+            if IS_WIN and self.tray:
+                self.tray.stop()  # removes the tray icon straight away on Windows
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(0)
 
     # -- window ------------------------------------------------------------------
     def _on_closing(self):
         if self.quitting or not self.tray:
             return True  # no tray icon to come back from: really close
+        if _is_app_quit():
+            self.quit()  # Cmd+Q, Dock → Quit, VoiceFlow → Quit: quit for real
         self.window.hide()  # keep running in the menu bar / tray
         self.window_visible = False
         return False
