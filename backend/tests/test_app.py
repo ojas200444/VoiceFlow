@@ -110,6 +110,55 @@ class FakeGemini:
     async def ask(self, instruction, kind, content):
         return f"Answer about {kind}"
 
+    # live dictation
+    live_script = None  # set by a test: what the fake Live session says back
+
+    def live_connect(self, vocabulary):
+        self.calls.append(("live", vocabulary))
+        return FakeLiveSession(self.live_script or {"final": "Send the VAHDAM deck by Friday."})
+
+    async def polish_text(self, text, profile, app, window, terms):
+        self.calls.append(("polish", profile, text))
+        return "main kal aaunga" if "मैं" in text else text + " [polished]"
+
+
+class FakeLiveSession:
+    """Stands in for client.aio.live.connect(): interim text while audio arrives, final after activity_end."""
+
+    def __init__(self, script):
+        self.script, self.sent, self.out = script, [], asyncio.Queue()
+
+    async def __aenter__(self):
+        if self.script.get("connect_error"):
+            raise RuntimeError(self.script["connect_error"])
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def send_realtime_input(self, audio=None, activity_start=None, activity_end=None, **kw):
+        from google.genai import types
+        if audio is not None:
+            self.sent.append(audio.data)
+            msg = types.LiveServerMessage(server_content=types.LiveServerContent(
+                interim_input_transcription=types.Transcription(text="send the vahdam")))
+            await self.out.put(msg)
+        if activity_end is not None and not self.script.get("never_answer"):
+            async def later():
+                await asyncio.sleep(self.script.get("delay", 0.05))
+                await self.out.put(types.LiveServerMessage(server_content=types.LiveServerContent(
+                    input_transcription=types.Transcription(text=self.script["final"]))))
+                if self.script.get("turn_complete", True):
+                    await self.out.put(types.LiveServerMessage(server_content=types.LiveServerContent(turn_complete=True)))
+            asyncio.create_task(later())
+
+    async def receive(self):
+        while True:
+            msg = await self.out.get()
+            yield msg
+            if msg.server_content and msg.server_content.turn_complete:
+                return
+
 
 @pytest.fixture
 def client():
@@ -326,3 +375,79 @@ def test_interrupted_meeting_resumes_and_reports_stalled(client):
     asyncio.run(main_mod._resume_interrupted(client.app.state.svc))   # what app start-up does
     m = client.get(f"/api/meetings/{mid}", headers=H).json()
     assert m["status"] == "completed" and not main_mod.pipelines_running()
+
+
+
+def _live_roundtrip(client, chunks=3, **start):
+    sid = client.post("/api/live/start", headers=H, json={"app_name": "WhatsApp", **start}).json()["id"]
+    assert sid
+    for _ in range(chunks):
+        assert client.post(f"/api/live/{sid}/audio", headers=H, content=b"\x00\x01" * 1600).json() == {"ok": True}
+    return client.post(f"/api/live/{sid}/finish", headers=H, json={"duration": 2.5}).json()
+
+
+def test_live_dictation_returns_text_and_logs_it(client):
+    client.gem.live_script = {"final": "Send the VAHDAM deck by Friday."}
+    r = _live_roundtrip(client)
+    assert r["live"] and r["text"] == "Send the VAHDAM deck by Friday" and r["profile"] == "messaging"  # chat: no full stop
+    assert any(c[0] == "live" for c in client.gem.calls)
+    rows = client.get("/api/dictations/recent", headers=H).json()
+    assert rows[0]["cleaned_text"] == "Send the VAHDAM deck by Friday"
+
+
+def test_live_dictation_polishes_hindi_and_emails(client):
+    client.gem.live_script = {"final": "मैं कल आऊंगा"}
+    assert _live_roundtrip(client)["text"] == "main kal aaunga"
+    client.gem.live_script = {"final": "Hi Divye, sharing the deck."}
+    r = _live_roundtrip(client, app_name="Mail", profile="formal_email")
+    assert r["text"].endswith("[polished]") and r["profile"] == "formal_email"
+
+
+def test_live_dictation_falls_back_when_gemini_fails(client):
+    client.gem.live_script = {"connect_error": "model not found"}
+    r = _live_roundtrip(client, chunks=0)
+    assert r["fallback"] and "model not found" in r["error"]
+    assert client.post("/api/live/nope/finish", headers=H, json={}).json()["fallback"]
+    assert client.post("/api/live/nope/audio", headers=H, content=b"x").status_code == 410
+
+
+def test_live_finishes_without_turn_complete():
+    from app.live import LiveDictation
+
+    async def go():
+        d = LiveDictation(lambda: FakeLiveSession({"final": "ok then", "turn_complete": False}), "general", None, None)
+        d.push(b"\x00" * 3200)
+        t0 = asyncio.get_running_loop().time()
+        text = await d.finish()
+        return text, asyncio.get_running_loop().time() - t0
+
+    text, took = asyncio.run(go())
+    assert text == "ok then" and took < 1.0
+
+
+def test_live_gives_up_if_server_never_answers():
+    from app.live import LiveDictation
+
+    async def go():
+        LiveDictation.FINISH_TIMEOUT = 0.3
+        try:
+            d = LiveDictation(lambda: FakeLiveSession({"never_answer": True, "final": ""}), "general", None, None)
+            d.push(b"\x00" * 3200)
+            await d.finish()
+        finally:
+            LiveDictation.FINISH_TIMEOUT = 2.5
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(go())
+
+
+
+def test_live_pauses_after_repeated_failures(client):
+    client.gem.live_script = {"connect_error": "503 overloaded"}
+    assert _live_roundtrip(client, chunks=0)["fallback"]
+    assert _live_roundtrip(client, chunks=0)["fallback"]
+    # two failures in a row → the app is told to use the normal upload for a while
+    assert client.post("/api/live/start", headers=H, json={}).json()["id"] is None
+    client.app.state.live.paused_until = 0
+    client.gem.live_script = {"final": "Back to normal."}
+    assert _live_roundtrip(client)["live"]

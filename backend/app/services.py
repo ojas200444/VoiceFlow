@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -12,6 +13,7 @@ from .db import Repo, day_bounds
 from .gemini_service import GeminiService
 from .ratelimit import friendly_error
 
+DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 log = logging.getLogger("voiceflow")
 
 CACHE_TTL = 60.0
@@ -86,6 +88,34 @@ class Services:
             profile = await self.resolve_profile(app, window)
         text = await self._require_gemini().clean_dictation(audio, mime, profile, app, window, await self.terms())
         return text, profile
+
+    # ------------------------------------------------------------ live dictation
+    async def start_live(self, app: str | None, window: str | None, profile: str | None):
+        from .live import LiveDictation
+
+        g = self._require_gemini()
+        if not profile or profile == "auto":
+            profile = await self.resolve_profile(app, window)
+        vocab = [t["term"] for t in await self.terms() if t.get("term")]
+        return LiveDictation(lambda: g.live_connect(vocab), profile, app, window)
+
+    async def finish_live(self, d) -> str:
+        text = await d.finish()
+        return await self.finalize_text(text, d.profile, d.app, d.window)
+
+    async def finalize_text(self, text: str, profile: str, app: str | None, window: str | None) -> str:
+        """Live transcription is already cleaned; only call Gemini again when the style needs it."""
+        if not text:
+            return ""
+        needs_polish = profile in ("formal_email", "technical") or DEVANAGARI.search(text)
+        if needs_polish and self.gemini:
+            try:
+                text = await self.gemini.polish_text(text, profile, app, window, await self.terms())
+            except Exception as err:  # noqa: BLE001 — the unpolished text is still good
+                log.warning("Polish step skipped: %s", err)
+        if profile == "messaging" and text.endswith(".") and text.count(".") == 1 and "\n" not in text:
+            text = text[:-1]  # chat messages: no full stop on a single sentence
+        return text
 
     # ----------------------------------------------------------------- meetings
     def local_dt(self, iso: str) -> datetime:

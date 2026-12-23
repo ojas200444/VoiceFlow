@@ -22,7 +22,8 @@ INLINE_LIMIT = 15 * 1024 * 1024  # bigger files go through the File API
 
 class GeminiService:
     def __init__(self, api_key: str, dictation_model: str, meeting_model: str,
-                 dictation_rpm: int = 10, meeting_rpm: int = 5, fallback_models: list[str] | None = None):
+                 dictation_rpm: int = 10, meeting_rpm: int = 5, fallback_models: list[str] | None = None,
+                 live_model: str = "gemini-3.5-transcribe-live"):
         # Keep the connection to Google open between dictations (httpx drops idle connections after
         # 5 s by default, so every dictation paid for a fresh DNS + TLS handshake).
         http = httpx.AsyncClient(
@@ -33,6 +34,7 @@ class GeminiService:
         self._last_warm = 0.0
         self.dictation_model = dictation_model
         self.meeting_model = meeting_model
+        self.live_model = live_model
         # Tried in order when the meeting model is overloaded or out of quota.
         self.meeting_models = [meeting_model] + [
             m for m in (fallback_models if fallback_models is not None else [dictation_model]) if m != meeting_model]
@@ -98,6 +100,24 @@ class GeminiService:
             await self.client.aio.models.get(model=self.dictation_model)
         except Exception as err:  # noqa: BLE001 — warming is best-effort
             log.debug("warm-up failed: %s", err)
+
+    # ------------------------------------------------------------ live dictation
+    def live_connect(self, vocabulary: list[str]):
+        """Async context manager: one Live API session for streaming dictation."""
+        from .live import live_config
+        return self.client.aio.live.connect(model=self.live_model, config=live_config(vocabulary))
+
+    async def polish_text(self, text: str, profile: str, app: str | None, window: str | None,
+                          terms: list[dict]) -> str:
+        """Quick text-only pass (style, Roman script for Hinglish, dictionary spellings)."""
+        cfg = types.GenerateContentConfig(
+            system_instruction=prompts.polish_system(profile, app, window, terms),
+            temperature=0.2, max_output_tokens=4096,
+        )
+        t0 = time.monotonic()
+        resp = await self._generate(self.dictation_model, text, cfg, fast=True)
+        log.info("Polish: %.2fs", time.monotonic() - t0)
+        return (resp.text or "").strip() or text
 
     # ----------------------------------------------------------------- dictation
     async def clean_dictation(self, audio: bytes, mime: str, profile: str, app: str | None,

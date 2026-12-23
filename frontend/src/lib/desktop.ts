@@ -29,6 +29,7 @@ export interface DeviceSettings {
   tap_to_toggle: boolean
   overlay: boolean
   sounds: boolean
+  live?: boolean
   launch_at_login: boolean
   paste: boolean
   web_url: string

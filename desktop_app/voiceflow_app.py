@@ -92,6 +92,7 @@ DEVICE_DEFAULTS = {
     "sounds": True,
     "paste": True,
     "launch_at_login": True,
+    "live": True,
 }
 
 
@@ -250,7 +251,7 @@ class DesktopApp:
             "backend_url": f"http://127.0.0.1:{PORT}", "access_token": token,
             "hotkey_mac": d["hotkey"], "hotkey_windows": d["hotkey"],
             "tap_to_toggle": d["tap_to_toggle"], "overlay": d["overlay"], "sounds": d["sounds"],
-            "paste": d["paste"],
+            "paste": d["paste"], "live": d.get("live", True),
         }
 
     def make_engine(self) -> None:
@@ -534,8 +535,8 @@ use “Sign out of this computer” in the menu-bar icon and connect again.</p><
 def selftest() -> int:
     """Used by the automatic build to check the packaged app is complete: `VoiceFlow --selftest`."""
     problems = []
-    for mod in ("app.main", "listener", "overlay", "webview", "uvicorn", "google.genai", "supabase", "fastmcp",
-                "updater", "version"):
+    for mod in ("app.main", "app.live", "listener", "overlay", "webview", "uvicorn", "google.genai",
+                "google.genai.live", "websockets.asyncio.client", "supabase", "fastmcp", "updater", "version"):
         try:
             __import__(mod)
         except Exception as err:  # noqa: BLE001

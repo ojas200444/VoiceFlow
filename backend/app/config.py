@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     meeting_model: str = "gemini-3.8-flash"
     # Backup model(s) for meetings when the main one is overloaded (comma-separated).
     meeting_fallback_models: str = "gemini-3.5-flash-lite"
+    # Streaming dictation on the desktop app (text is ready the moment you stop talking).
+    live_dictation: bool = True
+    live_model: str = "gemini-3.5-transcribe-live"
     dictation_rpm: int = 10           # stay under your free-tier per-minute quota
     meeting_rpm: int = 5
 

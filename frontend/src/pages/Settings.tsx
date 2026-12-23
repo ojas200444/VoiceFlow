@@ -265,6 +265,12 @@ function ThisDevice() {
             <option value="hold">Hold to talk</option>
           </Select>
         </Row>
+        <Row
+          title="Instant dictation"
+          desc="Sends your voice to Gemini while you talk, so the text appears the moment you stop. Turn off to send it only when you finish."
+        >
+          <Switch on={d.live !== false} onChange={(v) => save({ live: v })} />
+        </Row>
         <Row title="Floating indicator" desc="The small pill at the bottom of the screen while you dictate.">
           <Switch on={d.overlay} onChange={(v) => save({ overlay: v })} />
         </Row>

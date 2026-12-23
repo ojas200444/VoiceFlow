@@ -8,6 +8,7 @@ Hold the hotkey and speak, release to paste.  Double-tap it for hands-free mode
 from __future__ import annotations
 
 import io
+import queue
 import logging
 import platform
 import subprocess
@@ -81,6 +82,7 @@ DEFAULTS = {
     "keep_mic_open": False,        # faster start, but the mic indicator stays on
     "dashboard_url": "",
     "overlay": True,               # floating pill at the bottom of the screen while dictating
+    "live": True,                  # stream audio while you talk so the text is ready when you stop
 }
 
 
@@ -170,6 +172,7 @@ class Recorder:
         self.stream: sd.InputStream | None = None
         self.started = 0.0
         self.level = 0.0
+        self.sink = None  # called with raw PCM chunks while recording (live dictation)
         if keep_open:
             self._open()
 
@@ -180,6 +183,8 @@ class Recorder:
     def _cb(self, data, _frames, _time, _status):
         if self.recording:
             self.frames.append(data.copy())
+            if self.sink:
+                self.sink(data.tobytes())
             rms = float(np.sqrt(np.mean(np.square(data.astype(np.float32))))) if data.size else 0.0
             self.level = min(1.0, (rms / 4000) ** 0.6)
 
@@ -274,6 +279,92 @@ def matches(pressed: set[str], combo: set[str]) -> bool:
     return True
 
 
+class LiveStream:
+    """Sends microphone audio to the backend while you talk (live dictation).
+
+    finish() returns the finished text, or None when live isn't available or something went
+    wrong — the caller then sends the full recording the usual way, so nothing is ever lost.
+    """
+
+    CHUNK = 3200  # bytes = 100 ms of 16 kHz 16-bit mono
+
+    def __init__(self, backend_url: str, headers, app: str | None, window: str | None):
+        self.base = backend_url
+        self.http = requests.Session()
+        self.http.headers.update(headers)
+        self.meta = {"app_name": app or "", "window_title": window or ""}
+        self.q: queue.Queue[bytes | None] = queue.Queue()
+        self.sid: str | None = None
+        self.failed = False
+        self.thread = threading.Thread(target=self._run, daemon=True, name="live-stream")
+        self.thread.start()
+
+    def feed(self, pcm: bytes) -> None:
+        self.q.put(pcm)
+
+    def _post(self, path: str, **kw):
+        return self.http.post(f"{self.base}/api/live{path}", **kw)
+
+    def _run(self) -> None:
+        try:
+            r = self._post("/start", json=self.meta, timeout=5)
+            self.sid = r.json().get("id") if r.ok else None
+        except Exception as err:  # noqa: BLE001
+            log.info("Live dictation unavailable: %s", err)
+        if not self.sid:
+            self.failed = True
+        buf = bytearray()
+        while True:
+            try:
+                item = self.q.get(timeout=0.05)
+            except queue.Empty:
+                item = b""
+            if item:
+                buf += item
+            if self.failed:
+                buf.clear()
+            elif buf and (item is None or not item or len(buf) >= self.CHUNK):
+                try:
+                    r = self._post(f"/{self.sid}/audio", data=bytes(buf), timeout=5,
+                                   headers={"Content-Type": "application/octet-stream"})
+                    if not r.ok:
+                        raise RuntimeError(f"HTTP {r.status_code}")
+                except Exception as err:  # noqa: BLE001
+                    log.warning("Live audio stream stopped: %s", err)
+                    self.failed = True
+                buf.clear()
+            if item is None:
+                return
+
+    def finish(self, duration: float) -> str | None:
+        self.q.put(None)
+        self.thread.join(timeout=10)
+        if self.failed or not self.sid:
+            return None
+        try:
+            r = self._post(f"/{self.sid}/finish", json={"duration": round(duration, 2)}, timeout=20)
+            data = r.json() if r.ok else {"fallback": True, "error": f"HTTP {r.status_code}"}
+        except Exception as err:  # noqa: BLE001
+            data = {"fallback": True, "error": str(err)}
+        if data.get("fallback"):
+            log.warning("Live dictation fell back to upload: %s", data.get("error"))
+            return None
+        self.profile = data.get("profile")
+        return (data.get("text") or "").strip()
+
+    def cancel(self) -> None:
+        self.q.put(None)
+
+        def stop():
+            self.thread.join(timeout=10)
+            if self.sid:
+                try:
+                    self._post(f"/{self.sid}/cancel", timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+        threading.Thread(target=stop, daemon=True).start()
+
+
 class App:
     TAP = 0.30          # shorter than this = a tap, not a hold
     DOUBLE_TAP = 0.45   # max gap between taps
@@ -292,6 +383,7 @@ class App:
         self.last_tap = 0.0
         self.cancelled = False
         self.context: tuple[str | None, str | None] = (None, None)
+        self.live: LiveStream | None = None
         self.enabled = True
         self.icon = None
         self.error_until = 0.0
@@ -325,6 +417,7 @@ class App:
             return  # Fn is handled in mac_intercept
         if name == "esc" and self.state == "hands_free":
             self.rec.stop()  # Esc cancels a dictation without pasting anything
+            self._drop_live()
             self._reset()
             log.info("Dictation cancelled")
             return
@@ -356,10 +449,15 @@ class App:
         self.press_at = now
         self.cancelled = False
         self.context = active_window()
+        self.live = None
+        if self.cfg.get("live", True):
+            self.live = LiveStream(self.cfg["backend_url"], self.session.headers, *self.context)
+            self.rec.sink = self.live.feed
         try:
             self.rec.start()
         except Exception as err:  # noqa: BLE001
             log.error("Microphone error: %s", err)
+            self._drop_live()
             self._notify(f"Microphone error: {err}")
             chime("error", self.cfg["sounds"])
             return
@@ -377,6 +475,7 @@ class App:
         held = now - self.press_at
         if self.cancelled:
             self.rec.stop()
+            self._drop_live()
             self._reset()
             return
         if held < self.TAP:
@@ -392,6 +491,7 @@ class App:
             else:
                 self.last_tap = now
                 self.rec.stop()
+                self._drop_live()
                 self._reset()
             return
         self._finish()
@@ -403,10 +503,17 @@ class App:
 
     def _finish(self):
         wav, dur = self.rec.stop()
+        live, self.live, self.rec.sink = self.live, None, None
         self.state = "busy"
         self._set_icon("busy")
         chime("stop", self.cfg["sounds"])
-        self.pool.submit(self._process, wav, dur, *self.context)
+        self.pool.submit(self._process, wav, dur, *self.context, live)
+
+    def _drop_live(self):
+        self.rec.sink = None
+        if self.live:
+            self.live.cancel()
+            self.live = None
 
     def _reset(self):
         self.state = "idle"
@@ -420,11 +527,20 @@ class App:
         except Exception:  # noqa: BLE001 — purely an optimisation
             pass
 
-    def _process(self, wav: bytes, dur: float, app: str | None, title: str | None):
+    def _process(self, wav: bytes, dur: float, app: str | None, title: str | None, live=None):
         try:
             if dur < 0.4 or Recorder.is_silent(wav):
+                if live:
+                    live.cancel()
                 return
             t0 = time.monotonic()
+            if live:
+                text = live.finish(dur)
+                if text is not None:  # None → live didn't work this time; send the recording instead
+                    log.info("%.2fs (live) → %s: %s", time.monotonic() - t0, app, text[:80])
+                    if text:
+                        self._insert(text)
+                    return
             r = self.session.post(
                 f"{self.cfg['backend_url']}/api/dictate",
                 files={"audio": ("dictation.wav", wav, "audio/wav")},

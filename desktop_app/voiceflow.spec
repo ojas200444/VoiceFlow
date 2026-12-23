@@ -21,7 +21,7 @@ for pkg in ("fastmcp", "mcp", "certifi", "google.genai"):
 
 hidden = ["listener", "overlay", "updater", "version"]
 for pkg in ("app", "uvicorn", "fastmcp", "mcp", "webview", "pystray", "supabase", "postgrest", "storage3",
-            "supabase_auth", "realtime", "google.genai", "markdown_it"):
+            "supabase_auth", "realtime", "google.genai", "markdown_it", "websockets"):
     hidden += collect_submodules(pkg, filter=lambda n: ".cli" not in n and ".tests" not in n, on_error="ignore")
 hidden += (["pynput.keyboard._darwin", "pynput.mouse._darwin", "ApplicationServices", "Quartz", "AppKit"] if IS_MAC
            else ["pynput.keyboard._win32", "pynput.mouse._win32", "psutil"])

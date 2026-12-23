@@ -20,6 +20,7 @@ from .auth import require_instinct, require_owner
 from .config import Settings, get_settings
 from .db import Repo, today
 from .gemini_service import GeminiService
+from .live import LiveRegistry
 from .ratelimit import BUSY_MESSAGE, friendly_error
 from .services import Services
 
@@ -44,8 +45,10 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             r = await Repo.connect(s.supabase_url, s.supabase_service_role_key)
         if g is None and s.gemini_api_key:
             g = GeminiService(s.gemini_api_key, s.dictation_model, s.meeting_model, s.dictation_rpm, s.meeting_rpm,
-                              [m.strip() for m in s.meeting_fallback_models.split(",") if m.strip()])
+                              [m.strip() for m in s.meeting_fallback_models.split(",") if m.strip()],
+                              s.live_model)
         app.state.repo = r
+        app.state.live = LiveRegistry()
         app.state.svc = Services(r, g, s.timezone, s.owner_name) if r else None
         if app.state.svc:
             mcp_server.bind(app.state.svc)
@@ -163,6 +166,57 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             else:
                 background.add_task(_log_dictation, sv.repo, row)
         return {"text": text, "profile": used}
+
+    # ----------------------------------------------------- streaming dictation
+    def _log_row(text, used, app_name, window_title, duration, source):
+        return {"cleaned_text": text, "app_context": app_name or None, "window_title": window_title,
+                "formatting_profile": used, "duration_seconds": round(duration, 2) if duration else None,
+                "source": source}
+
+    @app.post("/api/live/start", dependencies=owner)
+    async def live_start(request: Request, body: dict = Body(default={})):
+        """Open a streaming dictation. {"id": null} means: not available here, use /api/dictate."""
+        sv = svc(request)
+        if s.serverless or not s.live_dictation or not sv.gemini or not request.app.state.live.available:
+            return {"id": None}
+        profile = body.get("profile") if body.get("profile") in PROFILES else None
+        d = await sv.start_live(body.get("app_name"), body.get("window_title"), profile)
+        request.app.state.live.add(d)
+        return {"id": d.id, "profile": d.profile}
+
+    @app.post("/api/live/{sid}/audio", dependencies=owner)
+    async def live_audio(sid: str, request: Request):
+        d = request.app.state.live.get(sid)
+        if not d or d.finished:
+            raise HTTPException(410, "This live dictation has ended")
+        d.push(await request.body())
+        return {"ok": True}
+
+    @app.post("/api/live/{sid}/finish", dependencies=owner)
+    async def live_finish(sid: str, request: Request, background: BackgroundTasks, body: dict = Body(default={})):
+        """Returns the finished text, or {"fallback": true} so the app sends the recording the usual way."""
+        sv = svc(request)
+        d = request.app.state.live.pop(sid)
+        if not d:
+            return {"fallback": True, "error": "unknown session"}
+        try:
+            text = await sv.finish_live(d)
+            request.app.state.live.record(True)
+        except Exception as err:  # noqa: BLE001
+            log.warning("Live dictation fell back: %s", err)
+            request.app.state.live.record(False)
+            return {"fallback": True, "error": str(err)[:300]}
+        if text:
+            row = _log_row(text, d.profile, d.app, d.window, body.get("duration"), body.get("source", "desktop"))
+            background.add_task(_log_dictation, sv.repo, row)
+        return {"text": text, "profile": d.profile, "live": True}
+
+    @app.post("/api/live/{sid}/cancel", dependencies=owner)
+    async def live_cancel(sid: str, request: Request):
+        d = request.app.state.live.pop(sid)
+        if d:
+            d.cancel()
+        return {"ok": True}
 
     @app.get("/api/dictations/recent", dependencies=owner)
     async def recent_dictations(request: Request, limit: int = 20):

@@ -58,6 +58,24 @@ Target: {where}
 Style: {PROFILES.get(profile, PROFILES['general'])}{dictionary_block(terms)}"""
 
 
+def polish_system(profile: str, app: str | None, window: str | None, terms: list[dict]) -> str:
+    where = app or "unknown app"
+    if window:
+        where += f' (window: "{window[:120]}")'
+    return f"""You tidy up text that a person just dictated (already transcribed and cleaned).
+Return ONLY the final text — no quotes, no preamble, no explanations.
+
+Rules:
+1. Keep their words and meaning. Do not add, answer, summarise or embellish anything.
+2. Hindi or Hinglish written in Devanagari → write it in Roman script the way they would type it
+   (e.g. "मैं कल आऊंगा" → "main kal aaunga"). English stays as it is.
+3. Apply the style below (layout, line breaks, salutation/sign-off on their own lines, lists).
+4. Spell custom-dictionary words exactly as listed.
+
+Target: {where}
+Style: {PROFILES.get(profile, PROFILES['general'])}{dictionary_block(terms)}"""
+
+
 def transcript_prompt(attendees: list[str], owner_name: str, bookmarks: list[dict], terms: list[dict]) -> str:
     people = ", ".join(attendees) if attendees else "not provided"
     marks = ""
