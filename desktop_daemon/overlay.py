@@ -5,8 +5,8 @@
 * processing → bars ripple quietly + spinner
 * error      → turns red for a moment
 
-The pill never takes keyboard focus and ignores the mouse, so pasting still goes
-to the app you were typing in.  One renderer (Pillow) draws every frame; a thin
+The pill never takes keyboard focus, so pasting still goes to the app you were typing
+in. While listening, the red dot is a stop button: click it to finish the dictation.  One renderer (Pillow) draws every frame; a thin
 native shim shows it — an NSPanel on macOS, a layered Tk window on Windows.
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ BARS, BAR_W, BAR_GAP = 11, 2.6, 3.2
 MARGIN_BOTTOM = 14        # gap above the Dock / taskbar
 
 Snapshot = Callable[[], tuple[str, float]]   # returns (state, mic level 0..1)
+STOP_HIT = 40             # the right-most 40 pt of the pill (around the red dot) is the stop button
 
 
 class PillRenderer:
@@ -69,12 +70,15 @@ class PillRenderer:
         # right-hand indicator
         cx = (W - 18) * s
         if state in ("listening", "handsfree"):
+            # red stop button: click it to finish
             pulse = 0.5 + 0.5 * math.sin(t * 5)
-            r = (3.4 + 0.6 * pulse) * s
-            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 69, 58, 255))
             if state == "handsfree":
-                rr = (6.5 + 1.2 * pulse) * s
-                d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=(255, 69, 58, 150), width=round(1.2 * s))
+                rr = (9.5 + 1.0 * pulse) * s
+                d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=(255, 69, 58, 140), width=round(1.2 * s))
+            r = 7.2 * s
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 69, 58, 255))
+            q = (2.3 + 0.25 * pulse) * s
+            d.rounded_rectangle((cx - q, cy - q, cx + q, cy + q), radius=0.8 * s, fill=(255, 255, 255, 245))
         elif state == "processing":
             for k in range(8):  # rotating dot spinner
                 ang = 2 * math.pi * k / 8
@@ -92,8 +96,9 @@ class _Animator:
     """Shared show/hide + fade logic; platforms only implement _show/_hide/_draw."""
     FPS = 30
 
-    def __init__(self, snapshot: Snapshot, scale: float):
+    def __init__(self, snapshot: Snapshot, scale: float, on_stop: Callable[[], None] | None = None):
         self.snapshot = snapshot
+        self.on_stop = on_stop
         self.r = PillRenderer(scale)
         self.alpha = 0.0
         self.visible = False
@@ -120,6 +125,15 @@ class _Animator:
             self._hide()
             self.visible = False
 
+    @property
+    def listening(self) -> bool:
+        return self.visible and self.last_state in ("listening", "handsfree")
+
+    def clicked(self, x_from_right: float) -> None:
+        """A click on the pill (x measured in points from its right edge)."""
+        if self.on_stop and self.listening and x_from_right <= STOP_HIT:
+            self.on_stop()
+
     def _show(self): ...
     def _hide(self): ...
     def _draw(self, img: Image.Image, alpha: float): ...
@@ -129,7 +143,7 @@ class _Animator:
 class MacOverlay(_Animator):
     """Call from the main thread before the run loop starts (i.e. before pystray's icon.run())."""
 
-    def __init__(self, snapshot: Snapshot):
+    def __init__(self, snapshot: Snapshot, on_stop: Callable[[], None] | None = None):
         import objc
         from AppKit import (NSApplication, NSBackingStoreBuffered, NSColor, NSImageView, NSPanel,
                             NSScreen, NSStatusWindowLevel, NSWindowCollectionBehaviorCanJoinAllSpaces,
@@ -139,7 +153,7 @@ class MacOverlay(_Animator):
 
         NSApplication.sharedApplication()
         screen = NSScreen.mainScreen()
-        super().__init__(snapshot, float(screen.backingScaleFactor()) if screen else 2.0)
+        super().__init__(snapshot, float(screen.backingScaleFactor()) if screen else 2.0, on_stop)
         self.NSScreen = NSScreen
 
         self.panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -150,15 +164,27 @@ class MacOverlay(_Animator):
         p.setBackgroundColor_(NSColor.clearColor())
         p.setHasShadow_(True)
         p.setLevel_(NSStatusWindowLevel)
-        p.setIgnoresMouseEvents_(True)
+        p.setIgnoresMouseEvents_(on_stop is None)  # clickable (stop button), but never takes focus
+        p.setBecomesKeyOnlyIfNeeded_(True)
         p.setHidesOnDeactivate_(False)
         p.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces
                                  | NSWindowCollectionBehaviorFullScreenAuxiliary
                                  | NSWindowCollectionBehaviorStationary)
-        self.view = NSImageView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
-        p.setContentView_(self.view)
-
         animator = self
+
+        class VoiceFlowPillView(NSImageView):
+            def acceptsFirstMouse_(self, _event):
+                return True  # react to the first click without activating VoiceFlow
+
+            def mouseDown_(self, event):
+                try:
+                    x = self.convertPoint_fromView_(event.locationInWindow(), None).x
+                    animator.clicked(W - x)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self.view = VoiceFlowPillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
+        p.setContentView_(self.view)
 
         class VoiceFlowTicker(NSObject):
             @objc.typedSelector(b"v@:@")
@@ -205,7 +231,7 @@ class WinOverlay(_Animator):
     """Runs its own Tk loop on a background thread."""
     KEY = (0, 0, 1)  # colour-key for transparency (pill is drawn on top of it)
 
-    def __init__(self, snapshot: Snapshot):
+    def __init__(self, snapshot: Snapshot, on_stop: Callable[[], None] | None = None):
         import ctypes
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -215,7 +241,7 @@ class WinOverlay(_Animator):
             dpi = ctypes.windll.user32.GetDpiForSystem()
         except Exception:  # noqa: BLE001
             dpi = 96
-        super().__init__(snapshot, dpi / 96)
+        super().__init__(snapshot, dpi / 96, on_stop)
         self.ready = threading.Event()
         threading.Thread(target=self._loop, daemon=True, name="overlay").start()
         self.ready.wait(3)
@@ -237,15 +263,18 @@ class WinOverlay(_Animator):
         root.configure(bg=key)
         root.attributes("-transparentcolor", key)
         pw, ph = round(W * self.r.s), round(H * self.r.s)
-        self.label = tk.Label(root, bd=0, bg=key)
+        self.label = tk.Label(root, bd=0, bg=key, cursor="hand2")
         self.label.pack()
+        self.label.bind("<Button-1>", lambda e: self.clicked((pw - e.x) / self.r.s))
         root.geometry(f"{pw}x{ph}+0+0")
         root.update_idletasks()
         self.hwnd = u32.GetParent(root.winfo_id())
         GWL_EXSTYLE = -20
         style = u32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
-        # layered | click-through | no taskbar button | never activates | topmost
-        style |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8
+        # layered | no taskbar button | never activates (clicks don't steal focus) | topmost
+        style |= 0x80000 | 0x80 | 0x08000000 | 0x8
+        if self.on_stop is None:
+            style |= 0x20  # click-through
         u32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, style)
         root.withdraw()
         self.ready.set()
@@ -289,11 +318,11 @@ class WinOverlay(_Animator):
         self.root.attributes("-alpha", max(0.01, alpha))
 
 
-def create_overlay(snapshot: Snapshot):
+def create_overlay(snapshot: Snapshot, on_stop: Callable[[], None] | None = None):
     """Returns an overlay for this OS, or None if it can't be created."""
     system = platform.system()
     if system == "Darwin":
-        return MacOverlay(snapshot)
+        return MacOverlay(snapshot, on_stop)
     if system == "Windows":
-        return WinOverlay(snapshot)
+        return WinOverlay(snapshot, on_stop)
     return None

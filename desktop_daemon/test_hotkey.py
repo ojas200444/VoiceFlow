@@ -74,4 +74,38 @@ app4._key_down("esc"); app4._key_up("esc"); assert app4.state == "idle" and sent
 app4.on_press(Key.ctrl); time.sleep(0.4); app4.on_release(Key.ctrl); assert sent4 == ["hands_free", "holding"]  # hold still works
 app4.on_press(Key.ctrl); app4.on_press(KeyCode("c")); app4.on_release(KeyCode("c")); app4.on_release(Key.ctrl)
 assert app4.state == "idle"  # Ctrl+C does not start dictation
+# 10. Red stop button on the pill finishes a hands-free dictation exactly once
+app5 = L.App(dict(cfg, hotkey_mac="fn", hotkey_windows="fn", tap_to_toggle=True)); sent5 = []
+app5._finish = lambda: (sent5.append(app5.state), app5.rec.stop(), setattr(app5, "state", "busy"))
+app5._key_down("fn"); app5._key_up("fn"); assert app5.state == "hands_free"
+app5.stop_from_pill(); assert sent5 == ["hands_free"] and app5.state == "busy"
+app5.stop_from_pill(); app5._key_down("fn"); app5._key_up("fn"); assert sent5 == ["hands_free"], sent5  # no second paste
+# 11. Missed key-up: the watchdog notices the key isn't held any more and finishes
+import threading as _t
+app6 = L.App(dict(cfg, hotkey_mac="fn", hotkey_windows="fn", tap_to_toggle=True)); sent6 = []
+app6._finish = lambda: (sent6.append(app6.state), app6.rec.stop(), app6._reset())
+physical = {"fn": True}
+app6._physically_down = lambda k: physical.get(k)
+_t.Thread(target=app6._release_watchdog, daemon=True).start()
+app6._key_down("fn"); time.sleep(0.5)            # held (watchdog sees it down)
+physical["fn"] = False; time.sleep(0.8)           # released, but the key-up event never arrives
+assert sent6 == ["holding"] and app6.state == "idle", (sent6, app6.state)
+# …but a key the OS never reports as held is never cut short
+app7 = L.App(dict(cfg, hotkey_mac="fn", hotkey_windows="fn", tap_to_toggle=True)); sent7 = []
+app7._finish = lambda: (sent7.append(app7.state), app7.rec.stop(), app7._reset())
+app7._physically_down = lambda k: False
+_t.Thread(target=app7._release_watchdog, daemon=True).start()
+app7._key_down("fn"); time.sleep(1.0); assert sent7 == [] and app7.state == "holding"
+app7._key_up("fn"); assert sent7 == ["holding"]
+
+# 12. Pill: stop button drawn; only clicks near the red dot, only while listening, stop it
+import overlay as O
+r = O.PillRenderer(2.0)
+for st in ("listening", "handsfree", "processing", "error"):
+    assert r.render(st).size == (224, 72)
+stops = []
+a = O._Animator(lambda: ("listening", 0.3), 2.0, on_stop=lambda: stops.append(1))
+a.step(); a.clicked(15); a.clicked(90); assert stops == [1], stops
+a.last_state = "processing"; a.clicked(15); assert stops == [1]
+
 print("hotkey state machine OK")

@@ -34,6 +34,7 @@ export interface DeviceSettings {
   paste: boolean
   web_url: string
   version: string
+  fn_conflicts?: string[]
   update?: {
     status: 'idle' | 'checking' | 'downloading' | 'ready' | 'up_to_date' | 'error' | 'disabled'
     current: string

@@ -442,6 +442,70 @@ class App:
             log.debug("fn detection failed: %s", err)
         return event
 
+    def stop_from_pill(self) -> None:
+        """The red stop button on the pill: finish now (stop the mic, paste what was said)."""
+        def stop(_name):
+            if self.state in ("holding", "hands_free"):
+                log.info("Stopped from the pill")
+                self.active = False
+                self._finish()
+        self._dispatch(stop, "pill")
+
+    # -- missed key releases --------------------------------------------------------------
+    # macOS's own Fn/Globe features (Dictation, emoji picker) and secure input fields can swallow
+    # the key-up, which left the pill stuck "listening". While a hold is in progress, check the
+    # keyboard's real state a few times a second and finish if the hotkey isn't actually held.
+    _MAC_FLAGS = {"fn": "kCGEventFlagMaskSecondaryFn", "ctrl": "kCGEventFlagMaskControl",
+                  "alt": "kCGEventFlagMaskAlternate", "cmd": "kCGEventFlagMaskCommand",
+                  "shift": "kCGEventFlagMaskShift"}
+    _WIN_VK = {"ctrl": 0x11, "ctrl_l": 0xA2, "ctrl_r": 0xA3, "alt": 0x12, "alt_l": 0xA4, "alt_r": 0xA5,
+               "alt_gr": 0xA5, "shift": 0x10, "shift_l": 0xA0, "shift_r": 0xA1, "cmd": 0x5B, "cmd_l": 0x5B,
+               "cmd_r": 0x5C, "f8": 0x77, "f9": 0x78, "f10": 0x79}
+
+    def _physically_down(self, name: str) -> bool | None:
+        """Is this key really held right now? None = can't tell for this key."""
+        try:
+            if IS_MAC:
+                import Quartz  # type: ignore
+                flag = self._MAC_FLAGS.get(name.split("_")[0])
+                if not flag:
+                    return None
+                state = Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateHIDSystemState)
+                return bool(state & getattr(Quartz, flag))
+            if IS_WIN:
+                import ctypes
+                vk = self._WIN_VK.get(name)
+                return None if vk is None else bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _release_watchdog(self) -> None:
+        missed, seen_down, hold = 0, False, None
+        while True:
+            time.sleep(0.15)
+            if self.state != "holding" or not self.active:
+                missed, seen_down, hold = 0, False, None
+                continue
+            if hold != self.press_at:  # a new press: start over
+                missed, seen_down, hold = 0, False, self.press_at
+            held = [self._physically_down(k) for k in self.combo]
+            if None in held:
+                continue
+            if all(held):
+                seen_down, missed = True, 0
+                continue
+            # Only trust this check once it has seen the key held during this press, so a
+            # keyboard that doesn't report the key here can never cut a dictation short.
+            if not seen_down:
+                continue
+            missed += 1
+            if missed >= 3:  # released ~0.5 s ago and the key-up never arrived
+                log.warning("Hotkey release was missed — finishing the dictation")
+                missed, seen_down = 0, False
+                for k in list(self.combo):
+                    self._dispatch(self._key_up, k)
+
     def _reenable_tap(self, why: str) -> None:
         tap = getattr(self.keyboard_listener, "_vf_tap", None) if self.keyboard_listener else None
         if tap is None:
@@ -691,7 +755,7 @@ class App:
         """macOS: call on the main thread before the UI run loop starts."""
         try:
             from overlay import create_overlay
-            self.overlay = create_overlay(self.overlay_snapshot)
+            self.overlay = create_overlay(self.overlay_snapshot, on_stop=self.stop_from_pill)
         except Exception as err:  # noqa: BLE001
             log.warning("Floating indicator unavailable: %s", err)
 
@@ -732,6 +796,7 @@ class App:
         self.keyboard_listener.start()
         if IS_MAC:
             threading.Thread(target=self._tap_watchdog, daemon=True, name="tap-watchdog").start()
+        threading.Thread(target=self._release_watchdog, daemon=True, name="release-watchdog").start()
         self._check_backend()
         verb = "Tap" if self.cfg["tap_to_toggle"] else "Hold"
         log.info("Ready. %s %s to dictate.", verb, self.hotkey_label())

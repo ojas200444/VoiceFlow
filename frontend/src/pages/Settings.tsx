@@ -4,7 +4,7 @@ import { Badge, Button, Card, Input, PageHeader, Select, Spinner, useToast } fro
 import { API_BASE, api, PROFILE_LABELS, type Profile, type ProfileRule } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { copy, localDate } from '../lib/format'
-import { HOTKEYS, type DeviceSettings } from '../lib/desktop'
+import { HOTKEYS, openExternal, type DeviceSettings } from '../lib/desktop'
 
 interface Info {
   desktop: boolean
@@ -259,6 +259,27 @@ function ThisDevice() {
             ))}
           </Select>
         </Row>
+        {!!d.fn_conflicts?.length && (
+          <div className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+            <p className="font-medium">macOS also uses the Fn / 🌐 key, which clashes with VoiceFlow</p>
+            <ul className="mt-1 list-disc pl-5 text-amber-800">
+              {d.fn_conflicts.map((c) => (
+                <li key={c}>{c}</li>
+              ))}
+            </ul>
+            <p className="mt-2 text-amber-800">
+              This can make your text appear twice or the pill get stuck. In Keyboard settings set{' '}
+              <b>“Press 🌐 key to”</b> to <b>Do Nothing</b>, and under <b>Dictation</b> change the{' '}
+              <b>Shortcut</b> to something other than 🌐 (or turn Dictation off).
+            </p>
+            <Button
+              className="mt-3"
+              onClick={() => openExternal('x-apple.systempreferences:com.apple.Keyboard-Settings.extension')}
+            >
+              Open Keyboard settings
+            </Button>
+          </div>
+        )}
         <Row title="How it starts" desc={d.tap_to_toggle ? 'Tap to start, tap again to finish. Esc cancels. Holding also works.' : 'Hold while you speak, let go to paste. Double-tap for hands-free.'}>
           <Select className="w-auto" value={d.tap_to_toggle ? 'tap' : 'hold'} onChange={(e) => save({ tap_to_toggle: e.target.value === 'tap' })}>
             <option value="tap">Tap to start / stop</option>

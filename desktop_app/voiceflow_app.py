@@ -18,6 +18,7 @@ import os
 import platform
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -94,6 +95,31 @@ DEVICE_DEFAULTS = {
     "launch_at_login": True,
     "live": True,
 }
+
+
+FN_ACTIONS = {1: "change the input source", 2: "show Emoji & Symbols", 3: "start Dictation"}
+
+
+def mac_fn_conflicts() -> list[str]:
+    """macOS features that also react to the Fn/🌐 key and would fight a Fn hotkey."""
+    if not IS_MAC:
+        return []
+    out = []
+    try:
+        from Foundation import CFPreferencesCopyAppValue
+        usage = CFPreferencesCopyAppValue("AppleFnUsageType", "com.apple.HIToolbox")
+        if usage is not None and int(usage) in FN_ACTIONS:
+            out.append(f'"Press 🌐 key to" is set to {FN_ACTIONS[int(usage)]}')
+        dictation = any(
+            bool(CFPreferencesCopyAppValue(key, domain))
+            for key, domain in (("Dictation Enabled", "com.apple.assistant.support"),
+                                ("DictationIMMasterDictationEnabled",
+                                 "com.apple.speech.recognition.AppleSpeechRecognitionPrefs")))
+        if dictation:
+            out.append("macOS Dictation is on (its shortcut is usually “Press 🌐 twice”)")
+    except Exception as err:  # noqa: BLE001
+        log.debug("Could not read keyboard settings: %s", err)
+    return out
 
 
 def _is_app_quit() -> bool:
@@ -221,7 +247,8 @@ class DesktopApp:
         d = self.store.data["device"]
         return {**d, "platform": PLATFORM, "version": VERSION,
                 "web_url": (self.store.data.get("cloud") or {}).get("web_url", ""),
-                "accessibility": mac_accessibility_ok(), "update": self.updater.snapshot()}
+                "accessibility": mac_accessibility_ok(), "update": self.updater.snapshot(),
+                "fn_conflicts": mac_fn_conflicts() if d.get("hotkey") == "fn" else []}
 
     def check_updates(self) -> dict:
         self.updater.check_now()
@@ -245,7 +272,9 @@ class DesktopApp:
         return self.get_settings()
 
     def open_external(self, url: str) -> None:
-        if url.startswith(("http://", "https://", "x-apple.systempreferences:", "ms-settings:")):
+        if url.startswith("x-apple.systempreferences:") and IS_MAC:
+            subprocess.Popen(["open", url])
+        elif url.startswith(("http://", "https://", "ms-settings:")):
             webbrowser.open(url)
 
     def show_window(self) -> None:
