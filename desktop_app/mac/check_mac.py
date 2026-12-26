@@ -204,6 +204,27 @@ def check_overlay():
     result(not ov.panel.isVisible(), "and it goes away again")
 
 
+def check_live_address():
+    """Reaches Google's live service with a made-up key. It must complain about the key, not say
+    "404 not found" — that would mean instant dictation can't work for anyone."""
+    import asyncio
+
+    from app.gemini_service import GeminiService
+    from app.live import live_config
+
+    async def knock(client, model):
+        try:
+            async with client.aio.live.connect(model=model, config=live_config(["VAHDAM"])):
+                return "connected"
+        except Exception as err:  # noqa: BLE001
+            return f"{type(err).__name__}: {err}"[:300]
+    g = GeminiService("AIzaSyMadeUpKeyForTheBuildCheck0000000", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+    print("  library default:", asyncio.run(knock(g.client, g.live_models[0])))
+    answer = asyncio.run(knock(g.live_client, g.live_models[0]))
+    print("  what we use:    ", answer)
+    result("404" not in answer and "key" in answer.lower(), "Google's live transcription service answers at the address we use")
+
+
 def check_clipboard():
     import listener as L
     L.clipboard_set("VoiceFlow तेज़ ✓")
@@ -242,7 +263,7 @@ def call(path, body=None):
     return json.loads(urllib.request.urlopen(req, timeout=90).read())
 
 
-def press(key, flags, hold=0.12):
+def press(key, flags, hold=0.03):
     """A real key press, modifiers included, as if typed on the keyboard."""
     import Quartz
     mods = {Quartz.kCGEventFlagMaskAlternate: 58, Quartz.kCGEventFlagMaskSecondaryFn: 63, Quartz.kCGEventFlagMaskControl: 59}
@@ -322,12 +343,13 @@ def check_keys(logfile, folder):
         f.unlink()
     # tap Control, say nothing, tap Control
     with Typed() as typed:
-        press(None, ctrl)
-        time.sleep(2)
-        press(None, ctrl)
-        time.sleep(2)
+        for _ in range(2):
+            press(None, ctrl)
+            time.sleep(2)
         result("Nothing said" in logfile.read_text(), "a silent dictation is recognised as silent")
         result(9 not in typed.keys, "…and nothing is pasted")
+        if logfile.read_text().count("Nothing said") + logfile.read_text().count("(upload)") < 1 + ("tap again" in logfile.read_text()):
+            press(53, 0)  # Esc: don't leave a dictation open for the next check
 
 
 def card_on_screen(pid):
@@ -456,7 +478,7 @@ if __name__ == "__main__":
         steps = [lambda: check_app(Path(sys.argv[2]).resolve())]
     else:
         allow()
-        steps = [check_overlay, check_clipboard, check_detection, check_call_audio]
+        steps = [check_live_address, check_overlay, check_clipboard, check_detection, check_call_audio]
     for step in steps:
         try:
             step()

@@ -31,6 +31,9 @@ class GeminiService:
             limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=600),
         )
         self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(httpx_async_client=http))
+        # The Live API only exists under v1beta. The library's default is v1, where every live
+        # connection is refused with "404", so this needs a client of its own.
+        self.live_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
         self._last_warm = 0.0
         self.dictation_model = dictation_model
         self.meeting_model = meeting_model
@@ -106,7 +109,7 @@ class GeminiService:
     def live_connect(self, model: str, vocabulary: list[str]):
         """Async context manager: one Live API session for streaming dictation."""
         from .live import live_config
-        return self.client.aio.live.connect(model=model, config=live_config(vocabulary))
+        return self.live_client.aio.live.connect(model=model, config=live_config(vocabulary))
 
     async def polish_text(self, text: str, profile: str, app: str | None, window: str | None,
                           terms: list[dict]) -> str:
