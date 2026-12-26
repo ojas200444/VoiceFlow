@@ -593,3 +593,26 @@ def test_part_prompt_keeps_speakers_together():
     p = prompts.part_prompt(["Divye"], "Agam", "[00:00:01] Agam (You): Hi\n[00:00:04] Speaker 2: Hello", "0:03–0:09", [])
     assert "Speakers so far: Agam (You), Speaker 2" in p and "0:03–0:09" in p
     assert prompts.shift_times("[00:05] A: x\n[00:01:10] B: [inaudible] at [10:30]", 60) == "[00:01:05] A: x\n[00:02:10] B: [inaudible] at [10:30]"
+
+
+def test_live_connects_under_v1beta():
+    """The library's default address (v1) refuses live connections with 404."""
+    from app.gemini_service import GeminiService
+    assert GeminiService("x", "a", "b").live_client._api_client._http_options.api_version == "v1beta"
+
+
+def test_live_state_is_visible(client):
+    import time as _t
+    _google_says(client, {"connect_error": "API key not valid"})
+    client.app.state.live.connect = client.gem.live_connect
+    _live_roundtrip(client)
+    assert "API key not valid" in client.app.state.live.state()["problem"]
+    _google_says(client, {"final": "Hi"})
+    for _ in range(40):
+        client.get("/api/health")
+        if client.app.state.live.state()["ready"]:
+            break
+        _live_roundtrip(client)
+        _t.sleep(0.2)
+    st = client.app.state.live.state()
+    assert st["ready"] and st["problem"] == ""

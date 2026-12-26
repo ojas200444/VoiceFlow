@@ -76,6 +76,11 @@ export interface SpeedEntry {
   live_problem?: string
 }
 
+export interface Speed {
+  recent: SpeedEntry[]
+  live: { on: boolean; ready: boolean; problem: string; model: string }
+}
+
 export const HOTKEYS: Record<DeviceSettings['platform'], { value: string; label: string }[]> = {
   mac: [
     { value: 'ctrl', label: 'Control' },

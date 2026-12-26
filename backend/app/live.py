@@ -324,11 +324,18 @@ class LiveService:
         self.last_error = ""
         self._spare: LiveConnection | None = None
         self._keeper: asyncio.Task | None = None
+        self._nudge = asyncio.Event()   # you just dictated: don't sit out the pause after a failure
 
     # -- availability --------------------------------------------------------
     @property
     def available(self) -> bool:
         return self.connect is not None and time.monotonic() >= self.paused_until
+
+    def state(self) -> dict:
+        """For Settings: is instant dictation actually working?"""
+        ready = bool(self._spare and self._spare.ready.is_set() and self._spare.usable)
+        return {"on": self.connect is not None, "ready": ready, "problem": "" if ready else self.last_error,
+                "model": self.models[0]}
 
     def record(self, ok: bool, error: str = "") -> None:
         if ok:
@@ -382,6 +389,7 @@ class LiveService:
         if vocabulary is not None:
             self.vocabulary = vocabulary
         self.last_used = time.time()
+        self._nudge.set()
         if self.connect and (self._keeper is None or self._keeper.done()):
             self._keeper = asyncio.create_task(self._keep())
 
@@ -395,9 +403,16 @@ class LiveService:
                     await self._spare.ready.wait()
                     if self._spare and self._spare.error:
                         err, self._spare = str(self._spare.error), None
+                        self.last_error = err[:300]
                         log.info("Couldn't pre-connect: %s", err)  # offline, asleep…: just try again later
                         if not self._switch_model(err):
-                            await asyncio.sleep(15)
+                            self._nudge.clear()
+                            try:
+                                await asyncio.wait_for(self._nudge.wait(), 15)
+                            except TimeoutError:
+                                pass
+                    elif self._spare:
+                        self.last_error = ""
             await asyncio.sleep(0.5)
         self._drop_spare()
 

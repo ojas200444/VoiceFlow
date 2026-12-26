@@ -4,7 +4,7 @@ import { Badge, Button, Card, Input, PageHeader, Select, Spinner, useToast } fro
 import { API_BASE, api, PROFILE_LABELS, type Profile, type ProfileRule } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { copy, localDate } from '../lib/format'
-import { AUDIO_PRIVACY, HOTKEYS, openExternal, type DeviceSettings, type SpeedEntry } from '../lib/desktop'
+import { AUDIO_PRIVACY, HOTKEYS, openExternal, type DeviceSettings, type Speed } from '../lib/desktop'
 
 interface Info {
   desktop: boolean
@@ -384,14 +384,25 @@ function CallAudioRow() {
 // How long the last dictations took, so "slow" can be pinned down instead of guessed at.
 function SpeedRow() {
   const toast = useToast()
-  const [list, setList] = useState<SpeedEntry[]>([])
+  const [speed, setSpeed] = useState<Speed | null>(null)
   useEffect(() => {
-    const load = () => api<SpeedEntry[]>('/api/device/speed').then(setList).catch(() => {})
+    const load = () => api<Speed>('/api/device/speed').then(setSpeed).catch(() => {})
     load()
     const t = setInterval(load, 4000)
     return () => clearInterval(t)
   }, [])
-  if (!list.length) return null
+  if (!speed) return null
+  const { recent: list, live } = speed
+  const link = live.on && (
+    <p className={live.problem ? 'text-amber-800' : ''}>
+      {live.problem
+        ? `Instant dictation isn't connected: ${live.problem}`
+        : live.ready
+          ? 'Instant dictation is connected and waiting.'
+          : 'Instant dictation connects when you start dictating.'}
+    </p>
+  )
+  if (!list.length) return link ? <div className="mt-4 rounded-xl bg-stone-50 px-4 py-3 text-[13px] text-stone-600">{link}</div> : null
   const last = list[list.length - 1]
   const typical = [...list].map((x) => x.total).sort((a, b) => a - b)[Math.floor(list.length / 2)]
   const slow = list.filter((x) => x.path !== 'live')
@@ -406,16 +417,17 @@ function SpeedRow() {
           size="sm"
           variant="ghost"
           onClick={async () => {
-            if (await copy(JSON.stringify(list, null, 1))) toast('Copied. Paste it into your message')
+            if (await copy(JSON.stringify(speed, null, 1))) toast('Copied. Paste it into your message')
             else toast('Couldn’t copy', 'error')
           }}
         >
           Copy details
         </Button>
       </div>
+      {link}
       {slow.length > 0 && (
         <p className="mt-1 text-amber-800">
-          {slow.length} of the last {list.length} couldn't use instant dictation: {slow[slow.length - 1].live_problem === 'slow' ? 'Google was slow to answer' : slow[slow.length - 1].live_problem || 'unknown reason'}
+          {slow.length} of the last {list.length} went the slower way: {slow[slow.length - 1].live_problem === 'slow' ? 'Google was slow to answer' : slow[slow.length - 1].live_problem || 'unknown reason'}
         </p>
       )}
     </div>

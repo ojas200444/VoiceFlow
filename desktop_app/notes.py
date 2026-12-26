@@ -627,7 +627,7 @@ class NotesController:
             self._uploading.discard(str(path))
             self.changed()
             return
-        self._show({"title": "Writing your notes…", "sub": "Usually ready in under a minute", "icon": "mic",
+        self._show({"title": "Writing your notes…", "sub": "You can carry on working", "icon": "mic",
                     "buttons": [("open", "Open", "plain"), ("dismiss", "", "close")]}, 12)
         self.last_meeting = None
         # in the background, so another call can be recorded straight away

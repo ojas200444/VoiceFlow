@@ -548,8 +548,8 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             return desktop.apply_update()
 
         @app.get("/api/device/speed", dependencies=owner)
-        async def device_speed():
-            return desktop.speed()
+        async def device_speed(request: Request):
+            return {"recent": desktop.speed(), "live": request.app.state.live.state()}
 
         @app.get("/api/device/notes", dependencies=owner)
         async def device_notes():
