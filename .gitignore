@@ -14,3 +14,4 @@ desktop_app/assets/icon.iconset/
 desktop_app/assets/icon.icns
 build/
 dist/
+desktop_app/mac/vf-sysaudio

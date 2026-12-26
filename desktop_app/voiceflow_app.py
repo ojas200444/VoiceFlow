@@ -94,6 +94,7 @@ DEVICE_DEFAULTS = {
     "paste": True,
     "launch_at_login": True,
     "live": True,
+    "call_popup": True,
 }
 
 
@@ -230,6 +231,26 @@ def mac_accessibility_ok(prompt: bool = False) -> bool | None:
         return None
 
 
+def mac_reopen_from_dock(show) -> None:
+    """Clicking the Dock icon (or opening the app again) shows the window. macOS asks the app's
+    delegate to do this; the window library doesn't answer, so after closing the window with the
+    red button the Dock icon seemed dead."""
+    if not IS_MAC:
+        return
+    try:
+        import objc
+        from webview.platforms.cocoa import BrowserView
+
+        def applicationShouldHandleReopen_hasVisibleWindows_(self, _app, _visible):
+            show()
+            return True
+        objc.classAddMethods(BrowserView.AppDelegate, [objc.selector(
+            applicationShouldHandleReopen_hasVisibleWindows_,
+            selector=b"applicationShouldHandleReopen:hasVisibleWindows:", signature=b"Z@:@Z")])
+    except Exception as err:  # noqa: BLE001
+        log.warning("Dock icon can't reopen the window: %s", err)
+
+
 # ------------------------------------------------------------------ the app
 class DesktopApp:
     def __init__(self) -> None:
@@ -240,6 +261,8 @@ class DesktopApp:
         self.server = None
         self.quitting = False
         self.window_visible = not BACKGROUND
+        self.notes = None    # call recorder + its card (desktop_app/notes.py)
+        self.calls = None    # notices when a call starts (desktop_app/calls.py)
         self.updater = Updater(VERSION, UPDATE_URL, data_dir(), SSL_CONTEXT, on_change=self._refresh_tray)
 
     # -- things the backend's /api/device/* endpoints call ---------------------
@@ -270,6 +293,64 @@ class DesktopApp:
             self.engine.apply(self._engine_cfg())
         self._refresh_tray()
         return self.get_settings()
+
+    # -- meeting notes ------------------------------------------------------------
+    def notes_status(self) -> dict:
+        return {**(self.notes.status() if self.notes else {"state": "unavailable"}),
+                "detects_calls": self.calls is not None}
+
+    def notes_do(self, action: str, details: dict) -> dict:
+        if not self.notes:
+            raise ValueError("Recording isn't available yet")
+        if action not in ("start", "stop", "discard", "mark"):
+            raise ValueError("Unknown action")
+        self.notes.do(action, **details)
+        time.sleep(0.4)  # long enough for the answer to show the new state
+        return self.notes_status()
+
+    def speed(self) -> list[dict]:
+        return list(self.engine.speed) if self.engine else []
+
+    def check_call_audio(self) -> dict:
+        """Listen to the computer's sound for a moment. On a Mac this brings up the permission question."""
+        if IS_MAC:
+            helper = resource_dir() / "vf-sysaudio"
+            if not helper.exists():
+                return {"ok": False, "problem": "This build can't record call audio"}
+            r = subprocess.run([str(helper), "--check", "4"], capture_output=True, text=True, timeout=60)
+            if r.returncode:
+                return {"ok": False, "problem": r.stderr.replace("ERROR", "").strip() or "Couldn't listen"}
+            return {"ok": True, "heard": json.loads(r.stdout or "{}").get("peak", 0) > 0}
+        return {"ok": IS_WIN, "heard": IS_WIN, "problem": "" if IS_WIN else "Not available here"}
+
+    def make_notes(self) -> None:
+        from calls import CallWatcher, audio_apps
+        from notes import CallRecorder, MacSystemAudio, NotesController, WindowsSystemAudio
+
+        helper = resource_dir() / "vf-sysaudio"
+        if IS_MAC:
+            system = (lambda sink: MacSystemAudio(helper, sink)) if helper.exists() else None
+        else:
+            system = WindowsSystemAudio if IS_WIN else None
+        folder = data_dir() / "recordings"
+        self.notes = NotesController(
+            folder, lambda: f"http://127.0.0.1:{PORT}", lambda: self.store.data["cloud"]["app_access_token"],
+            lambda: CallRecorder(folder, system, self.engine.rec._device, lambda: self.engine.state != "idle"),
+            self.open_page, lambda: bool(self.store.data["device"].get("call_popup", True)), self._refresh_tray)
+        overlay = getattr(self.engine, "overlay", None)
+        if overlay:
+            overlay.card, overlay.on_action = self.notes.card, self.notes.do
+        self.notes.start_recovery()
+        source = audio_apps()
+        if source:
+            self.calls = CallWatcher(source, self.notes.call_started, self.notes.call_quiet, self.notes.call_ended)
+            self.calls.start()
+
+    def open_page(self, path: str) -> None:
+        """Bring the window forward on a page of the dashboard."""
+        token = urllib.request.quote(self.store.data["cloud"]["app_access_token"])
+        self.show_window()
+        self.window.load_url(f"http://127.0.0.1:{PORT}{path}?desktop=1#vf_key={token}")
 
     def open_external(self, url: str) -> None:
         if url.startswith("x-apple.systempreferences:") and IS_MAC:
@@ -363,6 +444,11 @@ class DesktopApp:
                 pystray.MenuItem(
                     lambda _i: f"Restart to update ({self.updater.available})", lambda *_: self.apply_update(),
                     visible=lambda _i: self.updater.ready),
+                pystray.MenuItem(
+                    lambda _i: "Stop and write notes" if self.notes and self.notes.recorder
+                    else f"Take notes of the {self.notes.call} call" if self.notes and self.notes.call
+                    else "Record a meeting", lambda *_: self._tray_notes(),
+                    visible=lambda _i: self.notes is not None),
                 pystray.MenuItem("Pause dictation", self._toggle_pause,
                                  checked=lambda _i: bool(self.engine and not self.engine.enabled)),
                 pystray.Menu.SEPARATOR,
@@ -387,6 +473,10 @@ class DesktopApp:
                 self.tray.update_menu()
         except Exception:  # noqa: BLE001
             pass
+
+    def _tray_notes(self) -> None:
+        if self.notes:
+            self.notes.do("stop" if self.notes.recorder else "start")
 
     def _toggle_pause(self, *_):
         if self.engine:
@@ -439,11 +529,16 @@ class DesktopApp:
         if IS_WIN:
             self.engine.icon = self.tray  # tray icon colour follows recording state (AppKit needs main thread)
         self.engine.start_listening()
+        try:
+            self.make_notes()
+        except Exception:  # noqa: BLE001 — dictation must work even if this doesn't
+            log.exception("Meeting notes unavailable")
         self.window.load_url(self.dashboard_url())
         self._refresh_tray()
 
-    @staticmethod
-    def _meeting_in_progress() -> bool:
+    def _meeting_in_progress(self) -> bool:
+        if self.notes and (self.notes.busy or self.notes.call):
+            return True  # never restart during a call
         try:
             from app.main import pipelines_running
             return pipelines_running()
@@ -483,6 +578,7 @@ class DesktopApp:
         self.updater.start()
         threading.Thread(target=self._install_when_idle, daemon=True, name="update-idle").start()
 
+        mac_reopen_from_dock(self.show_window)
         api = SetupApi(self)
         self.window = webview.create_window(
             APP_NAME,
@@ -579,7 +675,7 @@ use “Sign out of this computer” in the menu-bar icon and connect again.</p><
 def selftest() -> int:
     """Used by the automatic build to check the packaged app is complete: `VoiceFlow --selftest`."""
     problems = []
-    for mod in ("app.main", "app.live", "listener", "overlay", "webview", "uvicorn", "google.genai",
+    for mod in ("app.main", "app.live", "listener", "overlay", "calls", "notes", "soundfile", "webview", "uvicorn", "google.genai",
                 "google.genai.live", "websockets.asyncio.client", "supabase", "fastmcp", "updater", "version"):
         try:
             __import__(mod)
@@ -591,6 +687,13 @@ def selftest() -> int:
         pass  # the server answered, so the secure connection itself worked
     except Exception as err:  # noqa: BLE001
         problems.append(f"https: {err}")
+    if IS_MAC and getattr(sys, "frozen", False) and not (resource_dir() / "vf-sysaudio").exists():
+        problems.append("the call-audio helper (vf-sysaudio) is missing")
+    if IS_WIN:
+        try:
+            __import__("pyaudiowpatch")
+        except Exception as err:  # noqa: BLE001
+            problems.append(f"pyaudiowpatch: {err}")
     web = resource_dir() / ("web" if getattr(sys, "frozen", False) else "frontend/dist") / "index.html"
     if not web.exists():
         problems.append(f"dashboard missing at {web}")

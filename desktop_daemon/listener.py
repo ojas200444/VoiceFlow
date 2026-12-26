@@ -17,6 +17,7 @@ import threading
 import time
 import wave
 import webbrowser
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -162,6 +163,31 @@ def chime(kind: str, enabled: bool) -> None:
     threading.Thread(target=play, daemon=True).start()
 
 
+# ----------------------------------------------------------------- clipboard
+def clipboard_get() -> str | None:
+    """The clipboard's text. On the Mac directly (the usual library starts a helper program)."""
+    try:
+        if IS_MAC:
+            from AppKit import NSPasteboard, NSPasteboardTypeString  # type: ignore
+            return NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString)
+        return pyperclip.paste()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clipboard_set(text: str) -> None:
+    if IS_MAC:
+        try:
+            from AppKit import NSPasteboard, NSPasteboardTypeString  # type: ignore
+            board = NSPasteboard.generalPasteboard()
+            board.clearContents()
+            if board.setString_forType_(text, NSPasteboardTypeString):
+                return
+        except Exception as err:  # noqa: BLE001
+            log.debug("Direct clipboard failed: %s", err)
+    pyperclip.copy(text)
+
+
 # ------------------------------------------------------------------ recorder
 class Recorder:
     def __init__(self, rate: int, keep_open: bool):
@@ -173,6 +199,7 @@ class Recorder:
         self.started = 0.0
         self.level = 0.0
         self.sink = None  # called with raw PCM chunks while recording (live dictation)
+        self._device = threading.Lock()  # opening and closing the microphone take turns
         if keep_open:
             self._open()
 
@@ -194,16 +221,25 @@ class Recorder:
         self.recording = True
         self.started = time.monotonic()
         if not self.keep_open:
-            self._open()
+            with self._device:
+                self._open()
+
+    def _close(self, stream) -> None:
+        with self._device:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception as err:  # noqa: BLE001
+                log.debug("Closing the microphone: %s", err)
 
     def stop(self) -> tuple[bytes, float]:
         self.recording = False
         self.level = 0.0
         dur = time.monotonic() - self.started
         if not self.keep_open and self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+            # closing takes 0.1–0.3 s; the text shouldn't wait for it
+            stream, self.stream = self.stream, None
+            threading.Thread(target=self._close, args=(stream,), daemon=True).start()
         audio = np.concatenate(self.frames) if self.frames else np.zeros((0, 1), dtype="int16")
         audio = self.trim_silence(audio, self.rate)
         buf = io.BytesIO()
@@ -291,11 +327,13 @@ class LiveStream:
 
     CHUNK = 3200  # bytes = 100 ms of 16 kHz 16-bit mono
 
-    def __init__(self, backend_url: str, headers, app: str | None, window: str | None):
+    def __init__(self, backend_url: str, headers):
         self.base = backend_url
         self.http = requests.Session()
+        self.http.trust_env = False  # it's this computer: never look for a proxy
         self.http.headers.update(headers)
-        self.meta = {"app_name": app or "", "window_title": window or ""}
+        self.timing: dict = {}
+        self.problem = ""
         self.q: queue.Queue[bytes | None] = queue.Queue()
         self.sid: str | None = None
         self.failed = False
@@ -310,9 +348,13 @@ class LiveStream:
 
     def _run(self) -> None:
         try:
-            r = self._post("/start", json=self.meta, timeout=5)
-            self.sid = r.json().get("id") if r.ok else None
+            r = self._post("/start", json={}, timeout=5)
+            data = r.json() if r.ok else {"reason": f"HTTP {r.status_code}"}
+            self.sid = data.get("id")
+            if not self.sid:
+                self.problem = str(data.get("reason") or "not available")
         except Exception as err:  # noqa: BLE001
+            self.problem = str(err)
             log.info("Live dictation unavailable: %s", err)
         if not self.sid:
             self.failed = True
@@ -334,25 +376,29 @@ class LiveStream:
                         raise RuntimeError(f"HTTP {r.status_code}")
                 except Exception as err:  # noqa: BLE001
                     log.warning("Live audio stream stopped: %s", err)
+                    self.problem = str(err)
                     self.failed = True
                 buf.clear()
             if item is None:
                 return
 
-    def finish(self, duration: float) -> str | None:
+    def finish(self, duration: float, app: str | None = None, window: str | None = None) -> str | None:
         self.q.put(None)
         self.thread.join(timeout=10)
         if self.failed or not self.sid:
             return None
         try:
-            r = self._post(f"/{self.sid}/finish", json={"duration": round(duration, 2)}, timeout=20)
+            r = self._post(f"/{self.sid}/finish", timeout=45, json={
+                "duration": round(duration, 2), "app_name": app or "", "window_title": window or ""})
             data = r.json() if r.ok else {"fallback": True, "error": f"HTTP {r.status_code}"}
         except Exception as err:  # noqa: BLE001
             data = {"fallback": True, "error": str(err)}
         if data.get("fallback"):
+            self.problem = str(data.get("error"))
             log.warning("Live dictation fell back to upload: %s", data.get("error"))
             return None
         self.profile = data.get("profile")
+        self.timing = data.get("timing") or {}
         return (data.get("text") or "").strip()
 
     def cancel(self) -> None:
@@ -389,10 +435,15 @@ class App:
         self.live: LiveStream | None = None
         self._keyq: queue.Queue | None = None
         self.keyboard_listener = None
+        self._context_thread: threading.Thread | None = None
+        self.mic_open = 0.0
+        self.speed: deque[dict] = deque(maxlen=20)  # where the time went, newest last (Settings → Speed)
+        self._restore: threading.Timer | None = None
         self.enabled = True
         self.icon = None
         self.error_until = 0.0
         self.session = requests.Session()
+        self.session.trust_env = False
         self.session.headers["Authorization"] = f"Bearer {cfg['access_token']}"
 
     # ----------------------------------------------------------- key events
@@ -565,25 +616,34 @@ class App:
             return
         self.press_at = now
         self.cancelled = False
-        self.context = active_window()
+        self.state = "holding"  # show the pill at once; the microphone needs a moment to open
+        self._set_icon("recording")
+        self.context = (None, None)
+        looking = threading.Thread(target=self._look_up_context, daemon=True)
+        looking.start()
+        self._context_thread = looking
         self.live = None
         if self.cfg.get("live", True):
-            self.live = LiveStream(self.cfg["backend_url"], self.session.headers, *self.context)
+            self.live = LiveStream(self.cfg["backend_url"], self.session.headers)
             self.rec.sink = self.live.feed
         try:
             self.rec.start()
         except Exception as err:  # noqa: BLE001
             log.error("Microphone error: %s", err)
             self._drop_live()
+            self._reset()
+            self.error_until = time.monotonic() + 1.6
             self._notify(f"Microphone error: {err}")
             chime("error", self.cfg["sounds"])
             return
-        self.state = "holding"
-        self._set_icon("recording")
+        self.mic_open = time.monotonic() - now
         threading.Thread(target=self._warm, daemon=True).start()
         timer = threading.Timer(self.cfg["max_seconds"], self._timeout)
         timer.daemon = True
         timer.start()
+
+    def _look_up_context(self) -> None:
+        self.context = active_window()
 
     def _hotkey_up(self):
         if self.state != "holding":
@@ -619,12 +679,13 @@ class App:
             self._finish()
 
     def _finish(self):
+        self.stopped_at = time.monotonic()
         wav, dur = self.rec.stop()
         live, self.live, self.rec.sink = self.live, None, None
         self.state = "busy"
         self._set_icon("busy")
         chime("stop", self.cfg["sounds"])
-        self.pool.submit(self._process, wav, dur, *self.context, live)
+        self.pool.submit(self._process, wav, dur, live, self.stopped_at)
 
     def _drop_live(self):
         self.rec.sink = None
@@ -644,19 +705,25 @@ class App:
         except Exception:  # noqa: BLE001 — purely an optimisation
             pass
 
-    def _process(self, wav: bytes, dur: float, app: str | None, title: str | None, live=None):
+    def _process(self, wav: bytes, dur: float, live=None, stopped: float | None = None):
         try:
             if dur < 0.4 or Recorder.is_silent(wav):
                 if live:
                     live.cancel()
                 return
-            t0 = time.monotonic()
+            t0 = stopped or time.monotonic()
+            if self._context_thread:
+                self._context_thread.join(timeout=0.5)
+            app, title = self.context
             if live:
-                text = live.finish(dur)
+                text = live.finish(dur, app, title)
                 if text is not None:  # None → live didn't work this time; send the recording instead
-                    log.info("%.2fs (live) → %s: %s", time.monotonic() - t0, app, text[:80])
+                    ready = time.monotonic()
                     if text:
                         self._insert(text)
+                    self._note_speed(dur, ready - t0, time.monotonic() - ready, {**live.timing, "path": live.timing.get("path", "live")})
+                    log.info("%.2fs (%s) → %s: %d characters", time.monotonic() - t0,
+                             live.timing.get("path", "live"), app, len(text))
                     return
             r = self.session.post(
                 f"{self.cfg['backend_url']}/api/dictate",
@@ -673,9 +740,12 @@ class App:
                     detail = r.text[:200]
                 raise RuntimeError(detail or f"HTTP {r.status_code}")
             text = (r.json().get("text") or "").strip()
-            log.info("%.2fs → %s [%s]: %s", time.monotonic() - t0, app, r.json().get("profile"), text[:80])
+            ready = time.monotonic()
             if text:
                 self._insert(text)
+            self._note_speed(dur, ready - t0, time.monotonic() - ready, {
+                "path": "upload", "live_problem": live.problem if live else "Instant dictation is off"})
+            log.info("%.2fs (upload) → %s [%s]: %d characters", time.monotonic() - t0, app, r.json().get("profile"), len(text))
         except Exception as err:  # noqa: BLE001
             saved = DATA_DIR / f"failed-{int(time.time())}.wav"
             saved.write_bytes(wav)
@@ -686,32 +756,39 @@ class App:
         finally:
             self._reset()
 
+    def _note_speed(self, spoke: float, text_after: float, paste: float, more: dict) -> None:
+        self.speed.append({"at": time.time(), "spoke": round(spoke, 1), "total": round(text_after + paste, 2),
+                           "text_after": round(text_after, 2), "paste": round(paste, 2),
+                           "mic_open": round(self.mic_open, 2), **more})
+
     def _insert(self, text: str):
-        previous = None
-        if self.cfg["restore_clipboard"]:
-            try:
-                previous = pyperclip.paste()
-            except Exception:  # noqa: BLE001
-                previous = None
-        pyperclip.copy(text)
+        if self._restore:  # a clipboard restore from the previous dictation is still waiting
+            self._restore.cancel()
+            previous, self._restore = self._restore.previous, None
+        else:
+            previous = clipboard_get() if self.cfg["restore_clipboard"] else None
+        clipboard_set(text)
         if not self.cfg["paste"]:
             self._notify("Copied — paste it where you need it")
             return
         deadline = time.monotonic() + 2
         while self.active and time.monotonic() < deadline:  # don't paste while the hotkey is still held
-            time.sleep(0.02)
-        time.sleep(0.05)
+            time.sleep(0.01)
+        time.sleep(0.02)
         mod = keyboard.Key.cmd if IS_MAC else keyboard.Key.ctrl
         with self.kb.pressed(mod):
             self.kb.press("v")
             self.kb.release("v")
-        if previous is not None:
-            time.sleep(0.5)  # give the target app time to read the clipboard
-            try:
-                if pyperclip.paste() == text:
-                    pyperclip.copy(previous)
-            except Exception:  # noqa: BLE001
-                pass
+        if previous is not None:  # put your own clipboard back once the app has read the text
+            def restore():
+                self._restore = None
+                if clipboard_get() == text:
+                    clipboard_set(previous)
+            timer = threading.Timer(0.7, restore)
+            timer.previous = previous
+            timer.daemon = True
+            self._restore = timer
+            timer.start()
 
     def overlay_snapshot(self) -> tuple[str, float]:
         if not self.cfg.get("overlay", True):

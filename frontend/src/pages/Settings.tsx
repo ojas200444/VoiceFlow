@@ -4,7 +4,7 @@ import { Badge, Button, Card, Input, PageHeader, Select, Spinner, useToast } fro
 import { API_BASE, api, PROFILE_LABELS, type Profile, type ProfileRule } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { copy, localDate } from '../lib/format'
-import { HOTKEYS, openExternal, type DeviceSettings } from '../lib/desktop'
+import { AUDIO_PRIVACY, HOTKEYS, openExternal, type DeviceSettings, type SpeedEntry } from '../lib/desktop'
 
 interface Info {
   desktop: boolean
@@ -292,6 +292,13 @@ function ThisDevice() {
         >
           <Switch on={d.live !== false} onChange={(v) => save({ live: v })} />
         </Row>
+        <Row
+          title="“Take notes” pop-up"
+          desc="When a Teams, Zoom, WhatsApp, Meet or other call starts, offer to take notes at the bottom of the screen."
+        >
+          <Switch on={d.call_popup !== false} onChange={(v) => save({ call_popup: v })} />
+        </Row>
+        {d.platform === 'mac' && <CallAudioRow />}
         <Row title="Floating indicator" desc="The small pill at the bottom of the screen while you dictate.">
           <Switch on={d.overlay} onChange={(v) => save({ overlay: v })} />
         </Row>
@@ -305,6 +312,7 @@ function ThisDevice() {
           <Switch on={d.launch_at_login} onChange={(v) => save({ launch_at_login: v })} />
         </Row>
       </div>
+      <SpeedRow />
       <UpdateRow d={d} onChange={setD} />
       {d.web_url && (
         <p className="mt-4 text-xs text-stone-500">
@@ -312,6 +320,93 @@ function ThisDevice() {
         </p>
       )}
     </Section>
+  )
+}
+
+// macOS asks for permission the first time; doing it here avoids being asked in the middle of a call.
+function CallAudioRow() {
+  const toast = useToast()
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<{ ok: boolean; heard?: boolean; problem?: string } | null>(null)
+  return (
+    <Row
+      title="Hear the other people on a call"
+      desc={
+        !result
+          ? 'macOS needs your permission once. Play any sound (a song or video), then press Check.'
+          : result.heard
+            ? 'Working: VoiceFlow can hear your calls.'
+            : result.ok
+              ? 'Nothing heard. Keep a sound playing and check again. Still nothing? Allow VoiceFlow under “System Audio Recording Only”.'
+              : (result.problem ?? 'It didn’t work.')
+      }
+    >
+      <div className="flex gap-2">
+        {result && !result.heard && (
+          <Button size="sm" variant="ghost" onClick={() => openExternal(AUDIO_PRIVACY)}>
+            Privacy settings
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={busy}
+          onClick={async () => {
+            setBusy(true)
+            try {
+              setResult(await api('/api/device/notes/check', { method: 'POST' }))
+            } catch (e) {
+              toast((e as Error).message, 'error')
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
+          Check
+        </Button>
+      </div>
+    </Row>
+  )
+}
+
+// How long the last dictations took, so "slow" can be pinned down instead of guessed at.
+function SpeedRow() {
+  const toast = useToast()
+  const [list, setList] = useState<SpeedEntry[]>([])
+  useEffect(() => {
+    const load = () => api<SpeedEntry[]>('/api/device/speed').then(setList).catch(() => {})
+    load()
+    const t = setInterval(load, 4000)
+    return () => clearInterval(t)
+  }, [])
+  if (!list.length) return null
+  const last = list[list.length - 1]
+  const typical = [...list].map((x) => x.total).sort((a, b) => a - b)[Math.floor(list.length / 2)]
+  const slow = list.filter((x) => x.path !== 'live')
+  return (
+    <div className="mt-4 rounded-xl bg-stone-50 px-4 py-3 text-[13px] text-stone-600">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span>
+          <b className="font-medium text-stone-900">Dictation speed:</b> your last text appeared {last.total.toFixed(1)} s after you stopped
+          {list.length > 2 && ` (typically ${typical.toFixed(1)} s)`}.
+        </span>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={async () => {
+            if (await copy(JSON.stringify(list, null, 1))) toast('Copied. Paste it into your message')
+            else toast('Couldn’t copy', 'error')
+          }}
+        >
+          Copy details
+        </Button>
+      </div>
+      {slow.length > 0 && (
+        <p className="mt-1 text-amber-800">
+          {slow.length} of the last {list.length} couldn't use instant dictation: {slow[slow.length - 1].live_problem || 'unknown reason'}
+        </p>
+      )}
+    </div>
   )
 }
 

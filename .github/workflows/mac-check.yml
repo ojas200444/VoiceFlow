@@ -1,0 +1,44 @@
+# Try changes on a real Mac without releasing them: push to the branch "mac-check".
+name: Mac check
+
+on:
+  push:
+    branches: [mac-check]
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            desktop_app/requirements.txt
+      - run: python -m pip install -q -r requirements.txt
+        working-directory: desktop_app
+      - name: Call-audio helper
+        run: |
+          sw_vers; swiftc --version
+          system_profiler SPAudioDataType || true
+          swiftc -O -target arm64-apple-macos12.0 desktop_app/mac/SystemAudio.swift -o desktop_app/mac/vf-sysaudio
+      - name: Tests
+        run: python desktop_app/test_notes.py
+      - name: Parts
+        if: always()
+        run: python desktop_app/mac/check_mac.py parts
+      - name: Package
+        if: always()
+        run: |
+          (cd frontend && npm ci && npm run build) >/dev/null
+          python desktop_app/assets/make_icons.py
+          iconutil -c icns desktop_app/assets/icon.iconset -o desktop_app/assets/icon.icns
+          pyinstaller desktop_app/voiceflow.spec --noconfirm --distpath dist --workpath build > pyi.log 2>&1 || (tail -50 pyi.log; exit 1)
+          codesign --force --deep --sign - dist/VoiceFlow.app
+          dist/VoiceFlow.app/Contents/MacOS/VoiceFlow --selftest
+      - name: Packaged app
+        if: always()
+        run: python desktop_app/mac/check_mac.py app dist/VoiceFlow.app

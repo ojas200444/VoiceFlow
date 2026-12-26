@@ -19,17 +19,19 @@ datas = [
 for pkg in ("fastmcp", "mcp", "certifi", "google.genai"):
     datas += collect_data_files(pkg)
 
-hidden = ["listener", "overlay", "updater", "version"]
+hidden = ["listener", "overlay", "calls", "notes", "soundfile", "updater", "version"]
 for pkg in ("app", "uvicorn", "fastmcp", "mcp", "webview", "pystray", "supabase", "postgrest", "storage3",
             "supabase_auth", "realtime", "google.genai", "markdown_it", "websockets"):
     hidden += collect_submodules(pkg, filter=lambda n: ".cli" not in n and ".tests" not in n, on_error="ignore")
 hidden += (["pynput.keyboard._darwin", "pynput.mouse._darwin", "ApplicationServices", "Quartz", "AppKit"] if IS_MAC
-           else ["pynput.keyboard._win32", "pynput.mouse._win32", "psutil"])
+           else ["pynput.keyboard._win32", "pynput.mouse._win32", "psutil", "pyaudiowpatch"])
 
 a = Analysis(
     [str(ROOT / "desktop_app" / "voiceflow_app.py")],
     pathex=[str(ROOT / "backend"), str(ROOT / "desktop_daemon"), str(ROOT / "desktop_app")],
     datas=datas,
+    # built by: swiftc desktop_app/mac/SystemAudio.swift (see .github/workflows/desktop.yml)
+    binaries=[(str(ROOT / "desktop_app" / "mac" / "vf-sysaudio"), ".")] if IS_MAC else [],
     hiddenimports=hidden,
     excludes=["pytest", "matplotlib", "IPython"] + (["tkinter"] if IS_MAC else []),
     noarchive=False,
@@ -58,6 +60,7 @@ if IS_MAC:
             "LSMinimumSystemVersion": "12.0",
             "NSHighResolutionCapable": True,
             "LSApplicationCategoryType": "public.app-category.productivity",
+            "NSAudioCaptureUsageDescription": "VoiceFlow records the other people on a call only while it takes notes for you.",
             "NSMicrophoneUsageDescription": "VoiceFlow listens to your microphone only while you dictate or record a meeting.",
         },
     )

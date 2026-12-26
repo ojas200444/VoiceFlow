@@ -6,39 +6,185 @@ import { api, type Template } from '../lib/api'
 import { supportsMeetingCapture } from '../lib/audio'
 import { backup, type SessionMeta } from '../lib/backup'
 import { clock } from '../lib/format'
-import { PASSCODE_KEY } from '../lib/auth'
-import { isDesktop, openExternal } from '../lib/desktop'
+import { AUDIO_PRIVACY, isDesktop, openExternal, type NotesStatus } from '../lib/desktop'
 import { useRecording, type MeetingForm } from '../lib/recording'
 
 export default function Record() {
   const r = useRecording()
-  if (r.phase === 'idle') return isDesktop() ? <InBrowser /> : <Setup />
+  if (r.phase === 'idle') return isDesktop() ? <InApp /> : <Setup />
   return <Live />
 }
 
-// Inside the desktop app window, tab/system-audio capture isn't available, so meetings
-// are recorded in the normal browser (signed in automatically). Results show up here.
-function InBrowser() {
-  const key = localStorage.getItem(PASSCODE_KEY) ?? ''
-  const url = `${window.location.origin}/record#vf_key=${encodeURIComponent(key)}`
+// Inside the desktop app the app itself records: your microphone plus the sound of the call,
+// from any program (Teams, Zoom, WhatsApp, a browser tab…).
+function InApp() {
+  const toast = useToast()
+  const nav = useNavigate()
+  const [st, setSt] = useState<NotesStatus | null>(null)
+  const [templates, setTemplates] = useState<Template[]>([])
+  const [form, setForm] = useState({ title: '', attendees: '', template: localStorage.getItem('vf.template') ?? 'standard_mom' })
+  const [busy, setBusy] = useState(false)
+  const [follow, setFollow] = useState(false) // stopped here: go to the meeting once it's saved
+  const [note, setNote] = useState('')
+  const active = st?.state === 'recording' || st?.state === 'saving'
+
+  useEffect(() => {
+    api<Template[]>('/api/templates').then(setTemplates).catch(() => {})
+  }, [])
+  useEffect(() => {
+    const load = () => api<NotesStatus>('/api/device/notes').then(setSt).catch(() => {})
+    load()
+    const t = setInterval(load, active || follow ? 700 : 2500)
+    return () => clearInterval(t)
+  }, [active, follow])
+  useEffect(() => {
+    if (follow && st?.state === 'idle') {
+      if (st.last_meeting) nav(`/meetings/${st.last_meeting}`)
+      else setFollow(false)
+    }
+  }, [follow, st, nav])
+
+  async function act(action: string, json: object = {}) {
+    setBusy(true)
+    try {
+      const s = await api<NotesStatus>(`/api/device/notes/${action}`, { json })
+      setSt(s)
+      if (action === 'start' && s.state === 'idle' && s.problem) toast(s.problem, 'error')
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!st) return null
+  if (st.state === 'saving' || (follow && st.state !== 'recording')) {
+    return (
+      <Card className="mt-10 flex flex-col items-center px-6 py-14 text-center">
+        <Loader2 className="size-8 animate-spin text-stone-400" />
+        <p className="mt-4 font-medium">Saving your recording…</p>
+        <p className="mt-1 text-sm text-stone-500">You can leave this page. The minutes appear under Today.</p>
+      </Card>
+    )
+  }
+
+  if (st.state === 'recording') {
+    return (
+      <>
+        <PageHeader title={st.call ? `${st.call} call` : 'Recording'} subtitle="VoiceFlow is taking notes" />
+        <Card className="flex flex-col items-center px-6 pt-10 pb-8">
+          <div className="flex items-center gap-2 text-sm font-medium text-red-600">
+            <span className="size-2.5 animate-pulse rounded-full bg-red-500" /> Recording
+          </div>
+          <div className="mt-3 font-mono text-6xl font-light tracking-tight tabular-nums">{clock(st.elapsed)}</div>
+          <div className="mt-8 grid w-full max-w-md gap-3">
+            <Meter icon={<Mic className="size-4" />} label="You" value={st.mic} />
+            <Meter icon={<MonitorSpeaker className="size-4" />} label="Others" value={st.others} />
+          </div>
+          {st.only_you && <OnlyYou />}
+          <div className="mt-8 flex flex-wrap justify-center gap-2">
+            <Button
+              variant="secondary"
+              icon={<Bookmark className="size-4" />}
+              onClick={() => {
+                act('mark', { note })
+                setNote('')
+                toast('Key moment marked')
+              }}
+            >
+              Mark key moment
+            </Button>
+            <Button
+              variant="primary"
+              loading={busy}
+              icon={<Square className="size-3.5 fill-current" />}
+              onClick={() => {
+                setFollow(true)
+                act('stop')
+              }}
+            >
+              Stop & write minutes
+            </Button>
+          </div>
+          <div className="mt-4 w-full max-w-md">
+            <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional note for the next key moment…" className="h-9 text-[13px]" />
+          </div>
+        </Card>
+        <div className="mt-6 text-center">
+          <Button variant="danger" size="sm" icon={<Trash2 className="size-3.5" />} onClick={() => confirm('Discard this recording? It cannot be recovered.') && act('discard')}>
+            Discard recording
+          </Button>
+        </div>
+      </>
+    )
+  }
+
   return (
     <>
-      <PageHeader title="Record a meeting" subtitle="No bots join your call." />
-      <Card className="flex flex-col items-center px-6 py-14 text-center">
-        <div className="mb-4 grid size-12 place-items-center rounded-xl bg-accent-50 text-accent-600">
-          <MonitorSpeaker className="size-6" />
+      <PageHeader title="Record a meeting" subtitle="No bots join your call. VoiceFlow records you and the others right here, from any app." />
+      {st.call && (
+        <Card className="mb-4 flex items-center gap-3 border-accent-100 bg-accent-50 p-4 text-sm">
+          <Headphones className="size-5 text-accent-600" />
+          <span className="flex-1 font-medium">You're on a {st.call} call</span>
+        </Card>
+      )}
+      <Card className="p-6">
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Label hint="optional — we'll suggest one">Meeting title</Label>
+            <Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Contract review" />
+          </div>
+          <div>
+            <Label hint="helps label speakers">Attendees</Label>
+            <Input value={form.attendees} onChange={(e) => setForm({ ...form, attendees: e.target.value })} placeholder="Divye, Aditya" />
+          </div>
+          <div>
+            <Label>Minutes template</Label>
+            <Select value={form.template} onChange={(e) => setForm({ ...form, template: e.target.value })}>
+              {(templates.length ? templates : [{ slug: 'standard_mom', name: 'Standard MOM' } as Template]).map((t) => (
+                <option key={t.slug} value={t.slug}>
+                  {t.name}
+                </option>
+              ))}
+            </Select>
+          </div>
         </div>
-        <p className="font-medium">Meetings are recorded in your browser</p>
-        <p className="mt-1 max-w-md text-sm text-stone-500">
-          To hear the other people on the call, VoiceFlow uses your browser's tab and screen-audio sharing, which isn't
-          available inside this window. The transcript and minutes appear here as usual.
-        </p>
-        <Button variant="primary" className="mt-6" onClick={() => openExternal(url)}>
-          Open the recorder in my browser
+        <Button
+          variant="primary"
+          className="mt-6 h-12 w-full text-[15px]"
+          loading={busy}
+          disabled={st.state === 'unavailable'}
+          icon={<span className="size-2.5 rounded-full bg-red-500" />}
+          onClick={() => {
+            localStorage.setItem('vf.template', form.template)
+            act('start', form)
+          }}
+        >
+          Start recording
         </Button>
-        <p className="mt-3 text-xs text-stone-400">Chrome, Edge, Brave or Arc work best. Safari can't share a tab's sound.</p>
       </Card>
+      <div className="mt-5 flex gap-3 rounded-xl bg-stone-100 p-4 text-sm text-stone-600">
+        <Info className="mt-0.5 size-4 shrink-0" />
+        <p>
+          {st.detects_calls && 'When a call starts, a “Take notes” card appears at the bottom of your screen, so you rarely need this page. '}
+          Let the others know you're recording. Headphones give the cleanest notes.
+        </p>
+      </div>
     </>
+  )
+}
+
+function OnlyYou() {
+  return (
+    <div className="mt-5 max-w-md rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">
+      <p className="font-medium">Only your voice is coming through so far</p>
+      <p className="mt-1 text-amber-800">
+        If the others have been talking, allow VoiceFlow under “System Audio Recording Only” in your privacy settings, then start again.
+      </p>
+      <Button size="sm" className="mt-2" onClick={() => openExternal(AUDIO_PRIVACY)}>
+        Open privacy settings
+      </Button>
+    </div>
   )
 }
 

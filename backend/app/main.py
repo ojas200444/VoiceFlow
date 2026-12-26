@@ -20,7 +20,7 @@ from .auth import require_instinct, require_owner
 from .config import Settings, get_settings
 from .db import Repo, today
 from .gemini_service import GeminiService
-from .live import LiveRegistry
+from .live import LiveService
 from .ratelimit import BUSY_MESSAGE, friendly_error
 from .services import Services
 
@@ -46,9 +46,10 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         if g is None and s.gemini_api_key:
             g = GeminiService(s.gemini_api_key, s.dictation_model, s.meeting_model, s.dictation_rpm, s.meeting_rpm,
                               [m.strip() for m in s.meeting_fallback_models.split(",") if m.strip()],
-                              s.live_model)
+                              [m.strip() for m in s.live_model.split(",") if m.strip()])
         app.state.repo = r
-        app.state.live = LiveRegistry()
+        live_ok = g is not None and s.live_dictation and not s.serverless and hasattr(g, "live_connect")
+        app.state.live = LiveService(g.live_connect if live_ok else None, list(getattr(g, "live_models", [])))
         app.state.svc = Services(r, g, s.timezone, s.owner_name) if r else None
         if app.state.svc:
             mcp_server.bind(app.state.svc)
@@ -57,10 +58,19 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         resume = None
         if app.state.svc and not s.serverless:
             resume = asyncio.create_task(_resume_interrupted(app.state.svc))
+            if desktop is not None and live_ok:
+                async def first_connection():  # so even the first dictation after opening the app is quick
+                    try:
+                        app.state.live.keep_ready(await app.state.svc.vocabulary())
+                    except Exception as err:  # noqa: BLE001
+                        log.info("Live dictation not warmed up: %s", err)
+                warm_task = asyncio.create_task(first_connection())
+                app.state.warm_task = warm_task
         async with mcp_http.lifespan(app):
             yield
         if resume and not resume.done():
             resume.cancel()
+        app.state.live.shutdown()
 
     app = FastAPI(title="VoiceFlow", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.add_middleware(
@@ -174,20 +184,18 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
                 "source": source}
 
     @app.post("/api/live/start", dependencies=owner)
-    async def live_start(request: Request, body: dict = Body(default={})):
+    async def live_start(request: Request):
         """Open a streaming dictation. {"id": null} means: not available here, use /api/dictate."""
-        sv = svc(request)
-        if s.serverless or not s.live_dictation or not sv.gemini or not request.app.state.live.available:
-            return {"id": None}
-        profile = body.get("profile") if body.get("profile") in PROFILES else None
-        d = await sv.start_live(body.get("app_name"), body.get("window_title"), profile)
-        request.app.state.live.add(d)
-        return {"id": d.id, "profile": d.profile}
+        svc(request)
+        live = request.app.state.live
+        if not live.available:
+            return {"id": None, "reason": live.last_error or "off"}
+        return {"id": live.start().id}
 
     @app.post("/api/live/{sid}/audio", dependencies=owner)
     async def live_audio(sid: str, request: Request):
         d = request.app.state.live.get(sid)
-        if not d or d.finished:
+        if not d:
             raise HTTPException(410, "This live dictation has ended")
         d.push(await request.body())
         return {"ok": True}
@@ -195,21 +203,32 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
     @app.post("/api/live/{sid}/finish", dependencies=owner)
     async def live_finish(sid: str, request: Request, background: BackgroundTasks, body: dict = Body(default={})):
         """Returns the finished text, or {"fallback": true} so the app sends the recording the usual way."""
-        sv = svc(request)
-        d = request.app.state.live.pop(sid)
+        sv, live = svc(request), request.app.state.live
+        d = live.pop(sid)
         if not d:
             return {"fallback": True, "error": "unknown session"}
+        app_name, window = body.get("app_name") or None, body.get("window_title") or None
+        profile = body.get("profile") if body.get("profile") in PROFILES else None
         try:
-            text = await sv.finish_live(d)
-            request.app.state.live.record(True)
+            r = await sv.finish_live(d, app_name, window, profile)
         except Exception as err:  # noqa: BLE001
             log.warning("Live dictation fell back: %s", err)
-            request.app.state.live.record(False)
+            live.record(False, str(err))
             return {"fallback": True, "error": str(err)[:300]}
-        if text:
-            row = _log_row(text, d.profile, d.app, d.window, body.get("duration"), body.get("source", "desktop"))
+        problem = r["timing"].get("live_problem", "")
+        live.record(not problem or problem == "slow", problem)
+        background.add_task(_after_live, sv, live)
+        if r["text"]:
+            row = _log_row(r["text"], r["profile"], app_name, window, body.get("duration"), body.get("source", "desktop"))
             background.add_task(_log_dictation, sv.repo, row)
-        return {"text": text, "profile": d.profile, "live": True}
+        return {**r, "live": r["timing"]["path"] == "live"}
+
+    async def _after_live(sv: Services, live: LiveService) -> None:
+        """Get a connection ready for the next dictation (with any new dictionary words)."""
+        try:
+            live.keep_ready(await sv.vocabulary())
+        except Exception:  # noqa: BLE001
+            live.keep_ready()
 
     @app.post("/api/live/{sid}/cancel", dependencies=owner)
     async def live_cancel(sid: str, request: Request):
@@ -502,6 +521,29 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         @app.post("/api/device/update/install", dependencies=owner)
         async def device_update_install():
             return desktop.apply_update()
+
+        @app.get("/api/device/speed", dependencies=owner)
+        async def device_speed():
+            return desktop.speed()
+
+        @app.get("/api/device/notes", dependencies=owner)
+        async def device_notes():
+            return desktop.notes_status()
+
+        @app.post("/api/device/notes/check", dependencies=owner)
+        async def device_notes_check():
+            return await asyncio.to_thread(desktop.check_call_audio)
+
+        @app.post("/api/device/notes/{action}", dependencies=owner)
+        async def device_notes_do(action: str, body: dict = Body(default={})):
+            allowed = {"start": {"title", "attendees", "template"}, "mark": {"note"}}.get(action, set())
+            details = {k: str(v) for k, v in body.items() if k in allowed}
+            if action == "start":
+                details["auto"] = False  # started by hand: only stops by hand
+            try:
+                return await asyncio.to_thread(desktop.notes_do, action, details)
+            except ValueError as err:
+                raise HTTPException(400, str(err)) from err
 
         @app.post("/api/device/show", dependencies=owner)
         async def device_show():

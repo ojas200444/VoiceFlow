@@ -90,29 +90,72 @@ class Services:
         return text, profile
 
     # ------------------------------------------------------------ live dictation
-    async def start_live(self, app: str | None, window: str | None, profile: str | None):
-        from .live import LiveDictation
+    HEDGE_AFTER = 1.5   # live text not back this long after you stop → also send the recording
 
-        g = self._require_gemini()
+    async def vocabulary(self) -> list[str]:
+        return [t["term"] for t in await self.terms() if t.get("term")]
+
+    async def finish_live(self, d, app: str | None, window: str | None, profile: str | None) -> dict:
+        """Text for a streamed dictation. If the live answer is slow or fails, the same audio is
+        sent the ordinary way as well, and whichever is ready first is used."""
+        t0 = time.monotonic()
         if not profile or profile == "auto":
             profile = await self.resolve_profile(app, window)
-        vocab = [t["term"] for t in await self.terms() if t.get("term")]
-        return LiveDictation(lambda: g.live_connect(vocab), profile, app, window)
+        live = asyncio.create_task(d.finish())
+        backup: asyncio.Task | None = None
+        path, live_error, text = "live", "", None
 
-    async def finish_live(self, d) -> str:
-        text = await d.finish()
-        return await self.finalize_text(text, d.profile, d.app, d.window)
+        await asyncio.wait({live}, timeout=self.HEDGE_AFTER + d.seconds / 60)
+        if live.done() and not live.exception():
+            text = live.result()
+        else:
+            live_error = str(live.exception()) if live.done() else "slow"
+            from .live import pcm_to_wav, trim_silence
+
+            async def ordinary() -> str:
+                wav = pcm_to_wav(await asyncio.to_thread(trim_silence, bytes(d.pcm)))
+                return await self._require_gemini().clean_dictation(
+                    wav, "audio/wav", profile, app, window, await self.terms())
+            backup = asyncio.create_task(ordinary())
+            waiting = {backup} if live.done() else {backup, live}
+            while waiting and text is None:
+                done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t.exception():
+                        if t is live:
+                            live_error = str(t.exception())
+                        elif not waiting:
+                            raise t.exception()
+                    elif text is None:
+                        text, path = t.result(), "live" if t is live else "upload"
+            for t in (live, backup):
+                if not t.done():
+                    t.cancel()
+            d.cancel()
+            if text is None:
+                raise RuntimeError(live_error or "no text came back")
+        t1 = time.monotonic()
+        if path == "live":  # the ordinary way already applies the style
+            text = await self.finalize_text(text, profile, app, window)
+        timing = {"path": path, "ready_connection": d.preconnected, "speech": round(d.seconds, 1),
+                  "text": round(t1 - t0, 2), "tidy": round(time.monotonic() - t1, 2)}
+        if live_error:
+            timing["live_problem"] = live_error[:200]
+        return {"text": text, "profile": profile, "timing": timing}
 
     async def finalize_text(self, text: str, profile: str, app: str | None, window: str | None) -> str:
-        """Live transcription is already cleaned; only call Gemini again when the style needs it."""
+        """Live text is already cleaned up. A second pass costs time, so it's only used where it's
+        really needed — Hindi in Devanagari (→ Roman) and longer emails — and never for long."""
         if not text:
             return ""
-        needs_polish = profile in ("formal_email", "technical") or DEVANAGARI.search(text)
-        if needs_polish and self.gemini:
+        hindi = bool(DEVANAGARI.search(text))
+        long_email = profile == "formal_email" and len(text.split()) >= 30
+        if (hindi or long_email) and self.gemini:
             try:
-                text = await self.gemini.polish_text(text, profile, app, window, await self.terms())
-            except Exception as err:  # noqa: BLE001 — the unpolished text is still good
-                log.warning("Polish step skipped: %s", err)
+                text = await asyncio.wait_for(
+                    self.gemini.polish_text(text, profile, app, window, await self.terms()), 4.0 if hindi else 1.5)
+            except Exception as err:  # noqa: BLE001 — the text is still good without it
+                log.warning("Polish step skipped: %s", err or type(err).__name__)
         if profile == "messaging" and text.endswith(".") and text.count(".") == 1 and "\n" not in text:
             text = text[:-1]  # chat messages: no full stop on a single sentence
         return text

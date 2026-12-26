@@ -23,6 +23,9 @@ export async function openExternal(url: string) {
   window.open(url, '_blank', 'noopener')
 }
 
+/** macOS: where "System Audio Recording Only" is switched on. */
+export const AUDIO_PRIVACY = 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+
 export interface DeviceSettings {
   platform: 'mac' | 'windows' | 'linux'
   hotkey: string
@@ -30,6 +33,7 @@ export interface DeviceSettings {
   overlay: boolean
   sounds: boolean
   live?: boolean
+  call_popup?: boolean
   launch_at_login: boolean
   paste: boolean
   web_url: string
@@ -42,6 +46,33 @@ export interface DeviceSettings {
     notes: string
     error: string
   }
+}
+
+export interface NotesStatus {
+  state: 'idle' | 'recording' | 'saving' | 'unavailable'
+  detects_calls: boolean
+  call: string | null
+  elapsed: number
+  mic: number
+  others: number
+  only_you: boolean
+  bookmarks: { t: number; note: string }[]
+  last_meeting: string | null
+  problem: string
+}
+
+export interface SpeedEntry {
+  at: number
+  spoke: number
+  total: number
+  text_after: number
+  paste: number
+  mic_open: number
+  path: 'live' | 'upload'
+  ready_connection?: boolean
+  text?: number
+  tidy?: number
+  live_problem?: string
 }
 
 export const HOTKEYS: Record<DeviceSettings['platform'], { value: string; label: string }[]> = {

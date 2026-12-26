@@ -70,6 +70,12 @@ jobs:
         if: matrix.target == 'mac'
         run: iconutil -c icns desktop_app/assets/icon.iconset -o desktop_app/assets/icon.icns
 
+      - name: Mac call-audio helper
+        if: matrix.target == 'mac'
+        run: |
+          swiftc -O -target arm64-apple-macos12.0 desktop_app/mac/SystemAudio.swift -o desktop_app/mac/vf-sysaudio
+          codesign --force --sign - desktop_app/mac/vf-sysaudio
+
       - name: Package app
         run: pyinstaller desktop_app/voiceflow.spec --noconfirm --distpath dist --workpath build
 
