@@ -317,7 +317,10 @@ class DesktopApp:
             helper = resource_dir() / "vf-sysaudio"
             if not helper.exists():
                 return {"ok": False, "problem": "This build can't record call audio"}
-            r = subprocess.run([str(helper), "--check", "4"], capture_output=True, text=True, timeout=60)
+            try:  # waits while macOS shows its question
+                r = subprocess.run([str(helper), "--check", "4"], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "problem": "macOS is still waiting for your answer. Click Allow, then check again."}
             if r.returncode:
                 return {"ok": False, "problem": r.stderr.replace("ERROR", "").strip() or "Couldn't listen"}
             return {"ok": True, "heard": json.loads(r.stdout or "{}").get("peak", 0) > 0}

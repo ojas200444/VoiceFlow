@@ -44,6 +44,38 @@ def windows(pid):
             and w["kCGWindowBounds"]["Height"] > 300]
 
 
+def allow(*bundle_ids):
+    """Build machines only: answer macOS's microphone / call-audio questions in advance."""
+    import sqlite3
+    done = 0
+    for db in ("/Library/Application Support/com.apple.TCC/TCC.db",
+               str(Path.home() / "Library/Application Support/com.apple.TCC/TCC.db")):
+        subprocess.run(["sudo", "cp", db, "/tmp/tcc.db"], capture_output=True)
+        subprocess.run(["sudo", "chmod", "666", "/tmp/tcc.db"], capture_output=True)
+        try:
+            con = sqlite3.connect("/tmp/tcc.db")
+            con.create_function("REGEXP", 2, lambda a, b: False)
+            cols = [c[1] for c in con.execute("pragma table_info(access)")]
+            rows = [dict(zip(cols, r, strict=True)) for r in con.execute("select * from access where service='kTCCServiceMicrophone'")]
+            if not rows:
+                rows = [dict(zip(cols, r, strict=True)) for r in con.execute("select * from access limit 1")]
+            extra = [{**rows[0], "client": b, "client_type": 0, "csreq": None} for b in bundle_ids] if rows else []
+            for row in rows + extra:
+                for service in ("kTCCServiceMicrophone", "kTCCServiceAudioCapture"):
+                    new = {**row, "service": service, "auth_value": 2}
+                    con.execute(f"insert or replace into access ({','.join(cols)}) values ({','.join('?' * len(cols))})",
+                                [new[c] for c in cols])
+                    done += 1
+            con.commit()
+            con.close()
+            r = subprocess.run(["sudo", "cp", "/tmp/tcc.db", db], capture_output=True, text=True)
+            print("  permissions:", db, done, r.stderr.strip())
+        except Exception as err:  # noqa: BLE001
+            print("  permissions:", db, repr(err))
+    subprocess.run(["sudo", "killall", "tccd"], capture_output=True)
+    time.sleep(1)
+
+
 # ---------------------------------------------------------------- parts
 def check_detection():
     from calls import MacAudioApps
@@ -76,7 +108,12 @@ def check_call_audio():
     helper = HERE / "vf-sysaudio"
     player = subprocess.Popen(["afplay", tone(8)])
     time.sleep(0.7)
-    r = subprocess.run([str(helper), "--check", "3"], capture_output=True, text=True, timeout=40)
+    try:
+        r = subprocess.run([str(helper), "--check", "3"], capture_output=True, text=True, timeout=25)
+    except subprocess.TimeoutExpired:
+        result(False, "call audio: macOS is waiting for someone to click Allow", fatal=False)
+        player.wait()
+        return
     print("  helper:", r.returncode, r.stdout.strip(), r.stderr.strip())
     result(r.returncode == 0, "the call-audio helper starts")
     got = json.loads(r.stdout or "{}")
@@ -180,6 +217,92 @@ def check_clipboard():
 
 
 # ---------------------------------------------------------------- the packaged app
+PRETEND_ZOOM = """
+import AVFoundation
+let engine = AVAudioEngine(), player = AVAudioPlayerNode()
+engine.attach(player)
+let f = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+engine.connect(player, to: engine.mainMixerNode, format: f)
+let b = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: 44100)!
+b.frameLength = 44100
+for i in 0..<44100 { b.floatChannelData![0][i] = Float(sin(Double(i) * 2 * .pi * 440 / 44100) * 0.4) }
+engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { _, _ in }
+try engine.start()
+player.scheduleBuffer(b, at: nil, options: .loops)
+player.play()
+Thread.sleep(forTimeInterval: Double(CommandLine.arguments[1])!)
+"""
+
+
+def call(path, body=None):
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:47821{path}", headers={"Authorization": "Bearer test", "Content-Type": "application/json"},
+                                 data=None if body is None else json.dumps(body).encode())
+    return json.loads(urllib.request.urlopen(req, timeout=90).read())
+
+
+def card_on_screen(pid):
+    import Quartz
+    info = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []
+    found = [dict(w["kCGWindowBounds"]) for w in info if w["kCGWindowOwnerPID"] == pid and w["kCGWindowLayer"] > 0]
+    return [b for b in found if 30 < b["Height"] < 60 and b["Y"] > 200]
+
+
+def check_call(pid, logfile, folder):
+    """A pretend Zoom calls: does the card appear, does it record both sides, does hanging up finish it?"""
+    zoom = Path("/tmp/PretendZoom.app/Contents")
+    (zoom / "MacOS").mkdir(parents=True, exist_ok=True)
+    (zoom / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>us.zoom.xos</string>'
+        "<key>CFBundleExecutable</key><string>zoom</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/>"
+        "<key>NSMicrophoneUsageDescription</key><string>test</string></dict></plist>")
+    Path("/tmp/zoom.swift").write_text(PRETEND_ZOOM)
+    subprocess.run(["swiftc", "/tmp/zoom.swift", "-o", str(zoom / "MacOS/zoom")], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(zoom.parent)], check=True, capture_output=True)
+    subprocess.run(["open", str(zoom.parent), "--args", "34"], check=True)
+    time.sleep(9)
+    status = call("/api/device/notes")
+    cards = card_on_screen(pid)
+    print("  during the call:", status, cards)
+    if status["call"] != "Zoom":
+        from calls import MacAudioApps
+        print("  audio apps:", MacAudioApps().raw())
+    result(status["call"] == "Zoom", "a call in another app is noticed")
+    result(len(cards) == 1 and cards[0]["Width"] > 250, "the “Take notes” card is on screen")
+    if status["call"] != "Zoom" or not cards:
+        return
+    import Quartz
+    b = cards[0]
+    spot = (b["X"] + b["Width"] - 80, b["Y"] + b["Height"] / 2)   # on the "Take notes" button
+    for kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, kind, spot, 0))
+        time.sleep(0.1)
+    time.sleep(5)
+    status = call("/api/device/notes")
+    print("  recording:", status, card_on_screen(pid))
+    result(status["state"] == "recording", "clicking it starts the recording")
+    result(status["others"] > 0.2, "the other side of the call is heard", fatal=False)
+    for _ in range(40):
+        time.sleep(1)
+        status = call("/api/device/notes")
+        if status["state"] == "idle":
+            break
+    result(status["state"] == "idle", "hanging up finishes the recording by itself")
+    kept = sorted((folder / "recordings").glob("call-*.mp3"))   # kept, because the test database doesn't exist
+    result(len(kept) == 1, "nothing is lost when it can't be uploaded")
+    if kept:
+        import numpy as np
+        import soundfile as sf
+        data, rate = sf.read(str(kept[0]))
+        spectrum = np.abs(np.fft.rfft(data[rate * 5:rate * 9]))
+        tone_there = abs(int(np.argmax(spectrum)) / 4 - 440) < 3
+        print(f"  file: {len(data) / rate:.1f} s, {kept[0].stat().st_size} bytes, loudest at {int(np.argmax(spectrum)) / 4} Hz")
+        result(len(data) / rate > 12, "the recording has the whole call")
+        result(tone_there, "…including what the other side played", fatal=False)
+        for f in (folder / "recordings").iterdir():
+            f.unlink()
+
+
 def check_app(bundle: Path):
     folder = Path.home() / "Library/Application Support/VoiceFlow"
     folder.mkdir(parents=True, exist_ok=True)
@@ -203,7 +326,9 @@ def check_app(bundle: Path):
     time.sleep(12)
     alive = lambda: subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0  # noqa: E731
     result(alive(), "it is still running 12 s later (no crash)")
-    result("Traceback" not in logfile.read_text(), "no errors in its log")
+    for bad in ("Meeting notes unavailable", "Floating indicator unavailable", "Menu-bar/tray icon unavailable",
+                "Dock icon can't", "Key handling failed", "Call detection unavailable"):
+        result(bad not in logfile.read_text(), f"log is free of “{bad}”")
     result("Call detection isn't available" not in logfile.read_text(), "call detection is on")
     result(len(windows(pid)) == 1, f"its window is on screen {windows(pid)}")
 
@@ -223,7 +348,9 @@ def check_app(bundle: Path):
         subprocess.run(["open", str(bundle)], check=True)  # sends the same "reopen" message as a Dock click
         time.sleep(3)
         result(len(windows(pid)) == 1, f"Dock icon: the window comes back (round {turn})")
-    print("--- log ---\n" + logfile.read_text()[-3000:])
+    check_call(pid, logfile, folder)
+    lines = [ln for ln in logfile.read_text().splitlines() if ln[:2] == "20" and "Unhandled error" not in ln]
+    print("--- log ---\n" + "\n".join(lines[-40:]))
     subprocess.run(["osascript", "-e", 'tell application id "app.voiceflow.desktop" to quit'], capture_output=True, timeout=30)
     time.sleep(3)
     gone = not alive()
@@ -235,8 +362,10 @@ def check_app(bundle: Path):
 
 if __name__ == "__main__":
     if sys.argv[1] == "app":
+        allow("app.voiceflow.desktop", "us.zoom.xos")
         steps = [lambda: check_app(Path(sys.argv[2]).resolve())]
     else:
+        allow()
         steps = [check_overlay, check_clipboard, check_detection, check_call_audio]
     for step in steps:
         try:

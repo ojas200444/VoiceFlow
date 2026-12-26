@@ -68,8 +68,10 @@ class MacSystemAudio:
         self.helper, self.on_audio = helper, on_audio
         self.proc: subprocess.Popen | None = None
         self.problem = ""
+        self.ready = False   # stays False while macOS shows its permission question
 
     def start(self) -> None:
+        self.ready = False
         self.proc = subprocess.Popen([str(self.helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE)
         threading.Thread(target=self._read, args=(self.proc,), daemon=True, name="call-audio").start()
@@ -83,7 +85,9 @@ class MacSystemAudio:
     def _messages(self, proc) -> None:
         for line in proc.stderr:
             text = line.decode("utf-8", "replace").strip()
-            if text.startswith("ERROR"):
+            if text == "READY" and proc is self.proc:
+                self.ready = True
+            elif text.startswith("ERROR"):
                 self.problem = text[6:]
                 log.warning("Call audio: %s", self.problem)
 
@@ -306,7 +310,9 @@ class CallRecorder:
                     self.mic.last = time.monotonic()
                     log.warning("Microphone: %s", err)
             # macOS asks for permission on first use; the sound only comes through after a restart.
-            if self.system and not self.call.heard and restarts < 6 and self.elapsed > 8:
+            # (While the question is still on screen, leave it alone.)
+            if (self.system and getattr(self.system, "ready", True) and not self.call.heard
+                    and restarts < 6 and self.elapsed > 8):
                 restarts += 1
                 try:
                     self.system.restart()
