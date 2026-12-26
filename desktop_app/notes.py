@@ -4,11 +4,16 @@
 file is written as the call goes on, so nothing is lost if the app or the Mac stops suddenly:
 unfinished recordings are picked up the next time VoiceFlow starts.
 
+`RunningTranscript` sends the call to be transcribed in parts while it's still going on. When it
+ends only the last bit and the minutes are left, so they're ready soon after. If any part fails,
+the whole recording is uploaded and transcribed the ordinary way instead.
+
 `NotesController` is the logic behind the card at the bottom of the screen:
     call starts → "Take notes?" → recording timer → "Writing your notes…" → "Notes are ready"
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import platform
@@ -21,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import requests
+from speech import speech_seconds
 
 log = logging.getLogger("voiceflow.notes")
 
@@ -179,13 +185,86 @@ class Track:
         return np.concatenate([out, np.zeros(n - out.size, dtype=np.int16)]) if out.size < n else out
 
 
+def as_mp3(samples: np.ndarray) -> bytes:
+    import soundfile as sf
+
+    buf = io.BytesIO()
+    with sf.SoundFile(buf, "w", samplerate=RATE, channels=1, format="MP3", subtype="MPEG_LAYER_III",
+                      compression_level=0.85, bitrate_mode="CONSTANT") as f:
+        for i in range(0, samples.size, RATE * 30):
+            f.write(samples[i:i + RATE * 30])
+    return buf.getvalue()
+
+
+class RunningTranscript:
+    """Transcribes a meeting part by part, in order, in the background."""
+
+    TRIES = 6
+
+    def __init__(self, send: Callable[..., str]):
+        self.send = send                  # send(mp3, offset=…, before=…, you=…) → text
+        self.texts: list[str] = []
+        self.failed = False
+        self._parts: queue.Queue = queue.Queue()
+        self._ending = threading.Event()
+        self._done = threading.Event()
+        threading.Thread(target=self._run, daemon=True, name="transcript").start()
+
+    def add(self, samples: np.ndarray, offset: float, you: str) -> None:
+        self._parts.put((samples, offset, you))
+
+    def _run(self) -> None:
+        while (part := self._parts.get()) is not None:
+            samples, offset, you = part
+            if self.failed or not speech_seconds(samples):
+                continue  # silence: nothing to transcribe
+            for attempt in range(self.TRIES):
+                t0 = time.monotonic()
+                try:
+                    text = self.send(as_mp3(samples), offset=offset, before="\n".join(self.texts)[-6000:], you=you).strip()
+                    if text:
+                        self.texts.append(text)
+                    log.info("Transcribed %s–%s in %.1fs", clock(offset), clock(offset + samples.size / RATE), time.monotonic() - t0)
+                    break
+                except Exception as err:  # noqa: BLE001
+                    log.warning("Part at %s not transcribed yet: %s", clock(offset), err)
+                    # plenty of time during the meeting; once it's over the ordinary way is the better bet
+                    if attempt == self.TRIES - 1 or self._ending.wait(min(60, 5 * 2 ** attempt)):
+                        self.failed = True
+                        break
+        self._done.set()
+
+    def cancel(self) -> None:
+        """Discarded or too short: send nothing more."""
+        self.failed = True
+        self._parts.put(None)
+        self._ending.set()
+
+    def finish(self, timeout: float) -> str | None:
+        """The whole transcript, or None if any of it is missing."""
+        self._parts.put(None)
+        self._ending.set()
+        if not self._done.wait(timeout) or self.failed:
+            return None
+        return "\n".join(self.texts).strip() or None
+
+
 class CallRecorder:
     """Microphone + call audio → one MP3 (about 14 MB an hour)."""
 
     LAG = 0.4   # both sources get this long to deliver before their part is mixed
+    PART = 240          # transcribe in parts of about this many seconds, cut where nobody is talking…
+    PART_MAX = 330      # …but no longer than this
+    PART_MIN = 15       # when it looks like the call just ended, anything from this length on is sent already
 
     def __init__(self, folder: Path, system_audio: Callable[[Callable], object] | None, audio_lock=None,
-                 dictating: Callable[[], bool] = lambda: False):
+                 dictating: Callable[[], bool] = lambda: False, transcribe: Callable[..., str] | None = None):
+        self._transcribe = transcribe
+        self.transcript: RunningTranscript | None = None
+        self._part: list[np.ndarray] = []
+        self._part_at = 0        # where the current part starts, in samples
+        self._you: list[tuple[float, bool]] = []   # (time, was it you talking?)
+        self._cut_now = threading.Event()
         self.folder, self._system, self._dictating = folder, system_audio, dictating
         self.lock = audio_lock or threading.Lock()   # opening devices takes turns with dictation
         self.mic, self.call = Track(), Track()
@@ -211,6 +290,9 @@ class CallRecorder:
         self.file = sf.SoundFile(str(self.path), "w", samplerate=RATE, channels=1, format="MP3",
                                  subtype="MPEG_LAYER_III", compression_level=0.85, bitrate_mode="CONSTANT")
         self._save_meta()
+        if self._transcribe:
+            who = self.meta["attendees"]
+            self.transcript = RunningTranscript(lambda mp3, **k: self._transcribe(mp3, attendees=who, **k))
         self.started = time.monotonic()
         if self._system:
             try:
@@ -277,6 +359,8 @@ class CallRecorder:
         return self.path
 
     def discard(self) -> None:
+        if self.transcript:
+            self.transcript.cancel()
         path = self.stop()
         forget(path)
 
@@ -285,9 +369,41 @@ class CallRecorder:
         n = due - self.written
         if n <= 0:
             return
-        mixed = self.mic.take(n).astype(np.int32) + self.call.take(n)
-        self.file.write(np.clip(mixed, -32768, 32767).astype(np.int16))
+        mine, theirs = self.mic.take(n), self.call.take(n)
+        mixed = np.clip(mine.astype(np.int32) + theirs, -32768, 32767).astype(np.int16)
+        self.file.write(mixed)
         self.written = due
+        if self.transcript:
+            loud = [float(np.sqrt(np.mean(np.square(x.astype(np.float32))))) for x in (mine, theirs, mixed)]
+            self._part.append(mixed)
+            self._you.append(((due - n - self._part_at) / RATE, loud[0] > 200 and loud[0] > 0.8 * loud[1]))
+            length = (due - self._part_at) / RATE
+            if (length >= self.PART_MAX or (length >= self.PART and loud[2] < 150)
+                    or (self._cut_now.is_set() and length >= self.PART_MIN)):
+                self._cut()
+            self._cut_now.clear()
+
+    def probably_over(self) -> None:
+        """The call seems to have ended: send what's there, so it's transcribed by the time we're sure."""
+        self._cut_now.set()
+
+    def _cut(self) -> None:
+        if not self._part:
+            return
+        samples, self._part = np.concatenate(self._part), []
+        self.transcript.add(samples, self._part_at / RATE, self._when_you_spoke() if self.call.heard else "")
+        self._part_at += samples.size
+        self._you = []
+
+    def _when_you_spoke(self) -> str:
+        """"0:03–0:09, 0:31–0:40": helps to tell you from the others."""
+        spans: list[list[float]] = []
+        for t, you in self._you:
+            if you and spans and t - spans[-1][1] < 1.2:
+                spans[-1][1] = t
+            elif you:
+                spans.append([t, t])
+        return ", ".join(f"{clock(a)}–{clock(b + 1)}" for a, b in spans if b - a >= 0.6)[:900]
 
     def _mix(self) -> None:
         checked = restarts = 0
@@ -319,6 +435,8 @@ class CallRecorder:
                 except Exception as err:  # noqa: BLE001
                     log.debug("Call audio: %s", err)
         self._write_until(int(self.elapsed * RATE))
+        if self.transcript:
+            self._cut()
 
 
 def forget(path: Path) -> None:
@@ -337,13 +455,14 @@ class NotesController:
         self.folder, self.make_recorder, self.open_page = folder, make_recorder, open_page
         self.backend_url, self.token = backend_url, token
         self.enabled, self.changed = enabled, changed
+        self.shortcut: Callable[[], str] = lambda: ""
         self.recorder: CallRecorder | None = None
         self.call: str | None = None         # the call going on right now, whether or not we take notes
         self._uploading: set[str] = set()
         self._offered: dict[str, float] = {}   # apps we already asked about during this call
         self.last_meeting: str | None = None
         self.problem = ""
-        self._auto = False                   # started from the pop-up: finish by itself when the call ends
+        self._auto = False                   # recording a call: finish by itself when the call ends
         self._card: dict | None = None
         self._until = 0.0
         self._lock = threading.RLock()
@@ -391,6 +510,8 @@ class NotesController:
         self.call = name
         self.changed()
         if self.recorder:
+            if self.recorder.elapsed < 600:  # started recording first, then joined the call
+                self._auto = True
             self._hide()  # "has the call ended?" — evidently not
             return
         asked = self._offered.get(name)
@@ -399,8 +520,15 @@ class NotesController:
             return
         self._offered[name] = time.monotonic()
         self._show({"title": "Phone or FaceTime call" if name.startswith("FaceTime or") else f"{name} call",
-                    "sub": "Take notes of this call?", "icon": "mic",
+                    "sub": f"Take notes? Or press {self.shortcut()}" if self.shortcut() else "Take notes of this call?",
+                    "icon": "mic",
                     "buttons": [("start", "Take notes", "primary"), ("dismiss", "", "close")]}, self.OFFER_FOR)
+
+    def call_lull(self) -> None:
+        """Nobody's microphone or sound for a few seconds: get a head start on the transcript."""
+        r = self.recorder
+        if r and self._auto:
+            r.probably_over()
 
     def call_quiet(self, name: str, sure: bool = True) -> None:
         if not sure:
@@ -437,10 +565,17 @@ class NotesController:
                 self._show({"title": "Something went wrong", "sub": str(err)[:60], "icon": "warn",
                             "buttons": [("dismiss", "", "close")]}, 10)
 
+    def _do_toggle(self) -> None:
+        """The keyboard shortcut."""
+        if self.recorder:
+            self._do_stop()
+        else:
+            self._do_start()
+
     def _do_dismiss(self) -> None:
         self._hide()
 
-    def _do_start(self, auto: bool = True, **meta) -> None:
+    def _do_start(self, **meta) -> None:
         if self.recorder:
             return
         self._hide()
@@ -454,7 +589,7 @@ class NotesController:
             self._show({"title": "Couldn't start recording", "sub": "Check VoiceFlow's Microphone permission",
                         "icon": "warn", "buttons": [("dismiss", "", "close")]}, 12)
             return
-        self.recorder, self._auto = r, auto and self.call is not None
+        self.recorder, self._auto = r, self.call is not None
         log.info("Taking notes%s", f" of the {self.call} call" if self.call else "")
         self.changed()
         limit = threading.Timer(self.LONGEST, lambda: self.recorder is r and self.do("stop"))
@@ -484,15 +619,44 @@ class NotesController:
         length = r.meta.get("duration", 0)
         log.info("Recorded %s", clock(length))
         if length < 5:
+            if r.transcript:
+                r.transcript.cancel()
             forget(path)
+            self._show({"title": "Recording stopped", "sub": "Too short to make notes", "icon": "warn",
+                        "buttons": [("dismiss", "", "close")]}, 4)
             self._uploading.discard(str(path))
             self.changed()
             return
-        self._show({"title": "Writing your notes…", "sub": "Usually takes a few minutes", "icon": "mic",
+        self._show({"title": "Writing your notes…", "sub": "Usually ready in under a minute", "icon": "mic",
                     "buttons": [("open", "Open", "plain"), ("dismiss", "", "close")]}, 12)
         self.last_meeting = None
         # in the background, so another call can be recorded straight away
-        threading.Thread(target=self.upload, args=(path,), daemon=True, name="notes-upload").start()
+        threading.Thread(target=self._hand_over, args=(path, r), daemon=True, name="notes-upload").start()
+
+    def _hand_over(self, path: Path, r: CallRecorder) -> None:
+        """Transcript if we have all of it, otherwise the recording."""
+        t0 = time.monotonic()
+        text = r.transcript.finish(90) if r.transcript else None
+        if text:
+            meta = r.meta
+            try:
+                with requests.Session() as http:
+                    http.trust_env = False
+                    resp = http.post(f"{self.backend_url()}/api/meetings/transcript", headers=self._headers(), timeout=60, json={
+                        "transcript": text, **{k: meta.get(k) for k in ("title", "attendees", "template", "duration", "bookmarks")}})
+                    resp.raise_for_status()
+                self.last_meeting = resp.json().get("id")
+                forget(path)
+                self._uploading.discard(str(path))
+                self.changed()
+                log.info("Transcript ready %.1fs after the end; writing the minutes", time.monotonic() - t0)
+                threading.Thread(target=self._tell_when_ready, args=(self.last_meeting,), daemon=True).start()
+                return
+            except Exception as err:  # noqa: BLE001
+                log.warning("Couldn't save the transcript (%s); sending the recording", err)
+        elif r.transcript:
+            log.info("The transcript isn't complete; sending the whole recording instead")
+        self.upload(path)
 
     def _do_open(self) -> None:
         self._hide()
@@ -501,6 +665,15 @@ class NotesController:
     # -- handing over to the backend ------------------------------------------------------
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.token()}"}
+
+    def transcribe_part(self, mp3: bytes, offset: float, before: str, you: str, attendees: str) -> str:
+        with requests.Session() as http:
+            http.trust_env = False
+            r = http.post(f"{self.backend_url()}/api/meetings/part", headers=self._headers(), timeout=180,
+                          files={"audio": ("part.mp3", mp3, "audio/mp3")},
+                          data={"offset": round(offset, 1), "before": before, "you": you, "attendees": attendees})
+            r.raise_for_status()
+            return str(r.json().get("text") or "")
 
     def upload(self, path: Path) -> bool:
         self._uploading.add(str(path))
@@ -547,7 +720,7 @@ class NotesController:
         except Exception:  # noqa: BLE001
             return 0
 
-    def _tell_when_ready(self, meeting_id: str, every: float = 8, tries: int = 450) -> None:
+    def _tell_when_ready(self, meeting_id: str, every: float = 2.5, tries: int = 1400) -> None:
         for _ in range(tries):
             time.sleep(every)
             try:

@@ -298,6 +298,18 @@ function ThisDevice() {
         >
           <Switch on={d.call_popup !== false} onChange={(v) => save({ call_popup: v })} />
         </Row>
+        <Row title="Meeting shortcut" desc="Starts recording a meeting from anywhere; press it again to stop and write the minutes.">
+          <Select className="w-auto" value={d.meeting_hotkey ?? 'both'} onChange={(e) => save({ meeting_hotkey: e.target.value as DeviceSettings['meeting_hotkey'] })}>
+            {(d.platform === 'mac'
+              ? [['both', 'Option + M or Fn + M'], ['alt', 'Option + M'], ['fn', 'Fn + M'], ['off', 'Off']]
+              : [['both', 'Alt + M'], ['off', 'Off']]
+            ).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </Select>
+        </Row>
         {d.platform === 'mac' && <CallAudioRow />}
         <Row title="Floating indicator" desc="The small pill at the bottom of the screen while you dictate.">
           <Switch on={d.overlay} onChange={(v) => save({ overlay: v })} />

@@ -110,6 +110,11 @@ class FakeGemini:
     async def ask(self, instruction, kind, content):
         return f"Answer about {kind}"
 
+    async def transcribe_part(self, audio, mime, offset, before, you, attendees, owner_name, terms):
+        self.calls.append(("part", offset, before, you, attendees))
+        from app import prompts
+        return prompts.shift_times("[00:02] Agam (You): Part text.", offset)
+
     # live dictation
     live_script = None  # set by a test: what the fake Live session says back
 
@@ -533,3 +538,58 @@ def test_silence_trimming():
     out = trim_silence(quiet + SPEECH * 10 + quiet)
     assert 1.0 <= len(out) / 32000 <= 1.8
     assert trim_silence(SPEECH * 10) == SPEECH * 10
+
+
+def test_app_name_never_reaches_the_model():
+    """Silence used to come back as the name of the app ("Claude", "Safari") because the prompt named it."""
+    import inspect
+
+    from app import prompts
+    from app.gemini_service import GeminiService
+    from google.genai import types
+
+    assert "app" not in inspect.signature(prompts.dictation_system).parameters
+    sent = []
+    g = GeminiService("x", "lite", "big")
+
+    async def fake(model, contents, config, fast=False, attempts=4):
+        sent.append(str(config.system_instruction) + str(contents[1:]))
+        return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(parts=[types.Part(text=" [No speech]. ")]))])
+    g._generate = fake
+    out = asyncio.run(g.clean_dictation(b"x", "audio/wav", "technical", "Claude", "My chat - Safari", []))
+    assert out == "" and "Claude" not in sent[0] and "Safari" not in sent[0]
+    assert prompts.without_marker("No speech today, please.") == "No speech today, please."
+
+
+def test_barely_any_sound_and_no_words_is_nothing(client):
+    from app.services import Services
+    old, Services.HEDGE_AFTER = Services.HEDGE_AFTER, 0.1
+    try:
+        class Deaf(FakeLiveSession):   # connected, but no words come back
+            async def send_realtime_input(self, **kw): ...
+        client.app.state.live._drop_spare()
+        client.app.state.live.connect = lambda *_: Deaf({})
+        r = _live_roundtrip(client, speech=0.12)
+        assert r["text"] == "" and client.get("/api/dictations/recent", headers=H).json() == []
+        r = _live_roundtrip(client, speech=1.4)      # clearly talking: the recording is sent as a backup
+        assert r["text"] and r["timing"]["path"] == "upload"
+    finally:
+        Services.HEDGE_AFTER = old
+
+
+def test_meeting_transcribed_in_parts(client):
+    r = client.post("/api/meetings/part", headers=H, files={"audio": ("part.mp3", b"x" * 100, "audio/mp3")},
+                    data={"offset": 3725, "before": "[00:00:01] Divye: Hi", "you": "0:03–0:09", "attendees": "Divye, Aditya"})
+    assert r.json()["text"] == "[01:02:07] Agam (You): Part text."
+    assert client.gem.calls[-1] == ("part", 3725.0, "[00:00:01] Divye: Hi", "0:03–0:09", ["Divye", "Aditya"])
+    r = client.post("/api/meetings/transcript", headers=H, json={"transcript": "[00:00:01] Divye: Send it by Friday.", "duration": 61.4})
+    m = client.get(f"/api/meetings/{r.json()['id']}", headers=H).json()
+    assert m["status"] == "completed" and m["title"] == "VAHDAM contract review" and m["duration_seconds"] == 61
+    assert client.post("/api/meetings/transcript", headers=H, json={"transcript": " "}).status_code == 400
+
+
+def test_part_prompt_keeps_speakers_together():
+    from app import prompts
+    p = prompts.part_prompt(["Divye"], "Agam", "[00:00:01] Agam (You): Hi\n[00:00:04] Speaker 2: Hello", "0:03–0:09", [])
+    assert "Speakers so far: Agam (You), Speaker 2" in p and "0:03–0:09" in p
+    assert prompts.shift_times("[00:05] A: x\n[00:01:10] B: [inaudible] at [10:30]", 60) == "[00:01:05] A: x\n[00:02:10] B: [inaudible] at [10:30]"

@@ -29,6 +29,8 @@ import yaml
 from PIL import Image, ImageDraw
 from pynput import keyboard
 
+from speech import speech_seconds
+
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
 HERE = Path(__file__).resolve().parent
@@ -83,6 +85,7 @@ DEFAULTS = {
     "keep_mic_open": False,        # faster start, but the mic indicator stays on
     "dashboard_url": "",
     "overlay": True,               # floating pill at the bottom of the screen while dictating
+    "meeting_hotkey": "both",      # record a meeting: "alt" (Option/Alt + M), "fn" (Fn + M, Mac), "both" or "off"
     "live": True,                  # stream audio while you talk so the text is ready when you stop
 }
 
@@ -269,9 +272,9 @@ class Recorder:
         return audio[start:end]
 
     @staticmethod
-    def is_silent(wav: bytes) -> bool:
-        samples = np.frombuffer(wav[44:], dtype="int16")
-        return samples.size == 0 or float(np.abs(samples).mean()) < 30
+    def speech(wav: bytes, rate: int) -> float:
+        """Seconds of actual talking in the recording."""
+        return speech_seconds(np.frombuffer(wav[44:], dtype="int16"), rate)
 
 
 # -------------------------------------------------------------------- hotkey
@@ -382,14 +385,15 @@ class LiveStream:
             if item is None:
                 return
 
-    def finish(self, duration: float, app: str | None = None, window: str | None = None) -> str | None:
+    def finish(self, duration: float, app: str | None = None, window: str | None = None,
+               speech: float | None = None) -> str | None:
         self.q.put(None)
         self.thread.join(timeout=10)
         if self.failed or not self.sid:
             return None
         try:
             r = self._post(f"/{self.sid}/finish", timeout=45, json={
-                "duration": round(duration, 2), "app_name": app or "", "window_title": window or ""})
+                "duration": round(duration, 2), "app_name": app or "", "window_title": window or "", "speech": speech})
             data = r.json() if r.ok else {"fallback": True, "error": f"HTTP {r.status_code}"}
         except Exception as err:  # noqa: BLE001
             data = {"fallback": True, "error": str(err)}
@@ -433,6 +437,8 @@ class App:
         self.cancelled = False
         self.context: tuple[str | None, str | None] = (None, None)
         self.live: LiveStream | None = None
+        self.on_meeting_key = lambda: None   # set by the desktop app: start / stop meeting notes
+        self._m_down = False
         self._keyq: queue.Queue | None = None
         self.keyboard_listener = None
         self._context_thread: threading.Thread | None = None
@@ -476,6 +482,62 @@ class App:
         if "fn" not in self.pressed:
             self._key_down("fn")
 
+    # -- the meeting shortcut (Option + M / Fn + M; Alt + M on Windows) --------------------------
+    # Only the exact combination counts, and the M is swallowed so it isn't typed (Option + M = "µ").
+    _MAC_MODS = {"shift": 0x20000, "ctrl": 0x40000, "alt": 0x80000, "cmd": 0x100000, "fn": 0x800000}
+    _MAC_M, _WIN_M = 46, 0x4D
+
+    def _meeting_combo(self, held: set[str]) -> bool:
+        want = self.cfg.get("meeting_hotkey", "both")
+        return (held == {"alt"} and want in ("alt", "both")) or (held == {"fn"} and want in ("fn", "both"))
+
+    def _meeting_key(self, _name: str = "") -> None:
+        if self.state == "holding":
+            self.cancelled = True  # Fn or Option is also the dictation key: this wasn't a dictation
+        self.on_meeting_key()
+
+    def _mac_meeting_key(self, event_type, event) -> bool:
+        """True = this key press was ours; don't pass it on."""
+        import Quartz  # type: ignore
+        if event_type not in (Quartz.kCGEventKeyDown, Quartz.kCGEventKeyUp):
+            return False
+        if Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode) != self._MAC_M:
+            return False
+        if event_type == Quartz.kCGEventKeyUp:
+            ours, self._m_down = self._m_down, False
+            return ours
+        flags = Quartz.CGEventGetFlags(event)
+        if not self._meeting_combo({k for k, bit in self._MAC_MODS.items() if flags & bit}):
+            return False
+        if not self._m_down:  # holding the keys down counts once
+            self._m_down = True
+            self._dispatch(self._meeting_key, "meeting")
+        return True
+
+    def win_filter(self, msg, data) -> bool:
+        """Windows' keyboard hook: Alt + M."""
+        if data.vkCode != self._WIN_M:
+            return True
+        ours = False
+        if msg in (0x100, 0x104):  # key down
+            import ctypes
+            down = ctypes.windll.user32.GetAsyncKeyState
+            held = {n for n, vk in (("ctrl", 0x11), ("shift", 0x10), ("cmd", 0x5B)) if down(vk) & 0x8000}
+            if data.flags & 0x20:
+                held.add("alt")
+            ours = self._meeting_combo(held)
+            if ours and not self._m_down:
+                self._m_down = True
+                self._dispatch(self._meeting_key, "meeting")
+                # an unused key in between, or letting go of Alt would open the window's menu
+                ctypes.windll.user32.keybd_event(0xE8, 0, 0, 0)
+                ctypes.windll.user32.keybd_event(0xE8, 0, 2, 0)
+        else:
+            ours, self._m_down = self._m_down, False
+        if ours:
+            self.keyboard_listener.suppress_event()  # raises: the hook swallows the key
+        return True
+
     def mac_intercept(self, event_type, event):
         """Runs inside macOS's keyboard hook: notice Fn/Globe (pynput can't) and keep the hook alive."""
         try:
@@ -483,6 +545,8 @@ class App:
             if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
                 self._reenable_tap("macOS paused the keyboard hook")
                 return event
+            if self._mac_meeting_key(event_type, event):
+                return None
             if (event_type == Quartz.kCGEventFlagsChanged
                     and Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode) == 63):
                 if Quartz.CGEventGetFlags(event) & Quartz.kCGEventFlagMaskSecondaryFn:
@@ -707,7 +771,9 @@ class App:
 
     def _process(self, wav: bytes, dur: float, live=None, stopped: float | None = None):
         try:
-            if dur < 0.4 or Recorder.is_silent(wav):
+            spoken = Recorder.speech(wav, self.cfg["sample_rate"]) if dur >= 0.25 else 0.0
+            if not spoken:  # nothing was said: nothing to send, nothing to paste
+                log.info("Nothing said (%.1fs)", dur)
                 if live:
                     live.cancel()
                 return
@@ -716,7 +782,7 @@ class App:
                 self._context_thread.join(timeout=0.5)
             app, title = self.context
             if live:
-                text = live.finish(dur, app, title)
+                text = live.finish(dur, app, title, spoken)
                 if text is not None:  # None → live didn't work this time; send the recording instead
                     ready = time.monotonic()
                     if text:
@@ -814,6 +880,13 @@ class App:
             pass
 
     # ------------------------------------------------------------ lifecycle
+    def meeting_label(self) -> str:
+        """The meeting shortcut in words, or ''."""
+        want = self.cfg.get("meeting_hotkey", "both")
+        if want == "off":
+            return ""
+        return ("Fn + M" if want == "fn" else "Option + M") if IS_MAC else "Alt + M"
+
     def hotkey_label(self) -> str:
         names = {"alt_r": "Right Alt/Option", "alt_l": "Left Alt/Option", "fn": "Fn", "ctrl": "Control",
                  "ctrl_l": "Left Control", "ctrl_r": "Right Control", "cmd_r": "Right Command"}
@@ -840,7 +913,8 @@ class App:
         """Create the key listener. macOS: must run on the MAIN thread — pynput reads the keyboard
         layout here, and recent macOS versions kill apps that do that from a background thread."""
         if getattr(self, "keyboard_listener", None) is None:
-            opts = {"darwin_intercept": self.mac_intercept} if IS_MAC else {}
+            opts = ({"darwin_intercept": self.mac_intercept} if IS_MAC
+                    else {"win32_event_filter": self.win_filter} if IS_WIN else {})
             lst = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **opts)
             if IS_MAC and hasattr(lst, "_create_event_tap"):
                 create = lst._create_event_tap

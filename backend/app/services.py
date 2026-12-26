@@ -95,7 +95,10 @@ class Services:
     async def vocabulary(self) -> list[str]:
         return [t["term"] for t in await self.terms() if t.get("term")]
 
-    async def finish_live(self, d, app: str | None, window: str | None, profile: str | None) -> dict:
+    SURELY_SPEECH = 0.2   # seconds of voice; with less, only the live model decides whether it was words
+
+    async def finish_live(self, d, app: str | None, window: str | None, profile: str | None,
+                          speech: float | None = None) -> dict:
         """Text for a streamed dictation. If the live answer is slow or fails, the same audio is
         sent the ordinary way as well, and whichever is ready first is used."""
         t0 = time.monotonic()
@@ -105,7 +108,15 @@ class Services:
         backup: asyncio.Task | None = None
         path, live_error, text = "live", "", None
 
+        doubtful = speech is not None and speech < self.SURELY_SPEECH
         await asyncio.wait({live}, timeout=self.HEDGE_AFTER + d.seconds / 60)
+        if doubtful and not live.done() and "connect" in d.timing and not (d.interim or d.text):
+            # Hardly any sound, and Google has heard no words either: that was nothing.
+            await asyncio.wait({live}, timeout=self.HEDGE_AFTER)
+            if not live.done() and not (d.interim or d.text):
+                live.cancel()
+                d.cancel()
+                return {"text": "", "profile": profile, "timing": {"path": "live", "speech": round(d.seconds, 1)}}
         if live.done() and not live.exception():
             text = live.result()
         else:

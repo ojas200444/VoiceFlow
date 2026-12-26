@@ -210,7 +210,8 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         app_name, window = body.get("app_name") or None, body.get("window_title") or None
         profile = body.get("profile") if body.get("profile") in PROFILES else None
         try:
-            r = await sv.finish_live(d, app_name, window, profile)
+            speech = body.get("speech")
+            r = await sv.finish_live(d, app_name, window, profile, float(speech) if speech is not None else None)
         except Exception as err:  # noqa: BLE001
             log.warning("Live dictation fell back: %s", err)
             live.record(False, str(err))
@@ -305,6 +306,30 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             _retry_count.pop(id, None)  # a manual retry starts the automatic attempts afresh
             background.add_task(_run_pipeline, sv, id, auto_retry=True)
         return {"ok": True}
+
+    # The desktop app transcribes a meeting in parts while it's still going on, so that only the
+    # minutes are left to write when it ends.
+    @app.post("/api/meetings/part", dependencies=owner)
+    async def transcribe_part(request: Request, audio: UploadFile = File(...), offset: float = Form(0),
+                              before: str = Form(""), you: str = Form(""), attendees: str = Form("")):
+        sv = svc(request)
+        g = sv._require_gemini()
+        text = await g.transcribe_part(await audio.read(), _mime(audio), offset, before, you, _str_list(attendees),
+                                       sv.owner_name, await sv.terms())
+        return {"text": text}
+
+    @app.post("/api/meetings/transcript", dependencies=owner)
+    async def meeting_from_transcript(request: Request, background: BackgroundTasks, body: dict = Body(...)):
+        """The transcript is already there: save it and write the minutes."""
+        sv = svc(request)
+        transcript = str(body.get("transcript") or "").strip()
+        if not transcript:
+            raise HTTPException(400, "The transcript is empty")
+        row = await sv.repo.insert_meeting({**_meeting_row(body), "diarized_transcript": transcript, "status": "processing"})
+        if s.serverless:
+            return await _run_pipeline(sv, row["id"])
+        background.add_task(_run_pipeline, sv, row["id"], auto_retry=True)
+        return row
 
     @app.post("/api/meetings", dependencies=owner)
     async def create_meeting(
@@ -538,8 +563,6 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         async def device_notes_do(action: str, body: dict = Body(default={})):
             allowed = {"start": {"title", "attendees", "template"}, "mark": {"note"}}.get(action, set())
             details = {k: str(v) for k, v in body.items() if k in allowed}
-            if action == "start":
-                details["auto"] = False  # started by hand: only stops by hand
             try:
                 return await asyncio.to_thread(desktop.notes_do, action, details)
             except ValueError as err:

@@ -108,4 +108,28 @@ a = O._Animator(lambda: ("listening", 0.3), 2.0, on_stop=lambda: stops.append(1)
 a.step(); a.clicked(15); a.clicked(90); assert stops == [1], stops
 a.last_state = "processing"; a.clicked(15); assert stops == [1]
 
+# 13. Meeting shortcut: exact combinations only; never leaves a dictation behind when Fn/Option is the dictation key
+app8 = L.App(dict(cfg, hotkey_mac="fn", hotkey_windows="fn", tap_to_toggle=True)); sent8, meet = [], []
+app8._finish = lambda: (sent8.append(app8.state), app8.rec.stop(), app8._reset())
+app8.on_meeting_key = lambda: meet.append(1)
+assert app8._meeting_combo({"alt"}) and app8._meeting_combo({"fn"})
+assert not any(app8._meeting_combo(x) for x in (set(), {"cmd"}, {"alt", "cmd"}, {"alt", "shift"}, {"fn", "ctrl"}))
+app8.cfg["meeting_hotkey"] = "alt"; assert app8._meeting_combo({"alt"}) and not app8._meeting_combo({"fn"})
+app8.cfg["meeting_hotkey"] = "off"; assert not app8._meeting_combo({"alt"})
+app8._key_down("fn"); assert app8.state == "holding"
+app8._meeting_key(); time.sleep(0.4); app8._key_up("fn")
+assert meet == [1] and sent8 == [] and app8.state == "idle", (meet, sent8, app8.state)
+# 14. Nothing said: nothing is sent or pasted
+import numpy as np, io, wave
+def wav(x):
+    b = io.BytesIO(); w = wave.open(b, "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(x.astype("int16").tobytes()); w.close(); return b.getvalue()
+class Live:
+    said = []; cancelled = 0; timing = {}
+    def finish(self, dur, app, title, speech): Live.said.append(speech); return "hello"
+    def cancel(self): Live.cancelled += 1
+app9 = L.App(dict(cfg)); pasted = []; app9._insert = pasted.append
+app9.rec.speech = None; L.Recorder.speech = staticmethod(lambda w, r: L.speech_seconds(np.frombuffer(w[44:], dtype="int16"), r))
+app9._process(wav(np.random.default_rng(0).normal(0, 25, 32000)), 2.0, Live()); assert pasted == [] and Live.cancelled == 1 and app9.state == "idle"
+t = np.arange(32000) / 16000; app9._process(wav(3000 * np.sin(2 * np.pi * 300 * t) * np.abs(np.sin(9 * t))), 2.0, Live()); assert pasted == ["hello"] and Live.said[0] > 0.5
+
 print("hotkey state machine OK")

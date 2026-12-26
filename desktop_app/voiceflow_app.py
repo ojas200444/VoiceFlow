@@ -95,6 +95,7 @@ DEVICE_DEFAULTS = {
     "launch_at_login": True,
     "live": True,
     "call_popup": True,
+    "meeting_hotkey": "both",   # Option + M and Fn + M on a Mac, Alt + M on Windows
 }
 
 
@@ -338,15 +339,19 @@ class DesktopApp:
         folder = data_dir() / "recordings"
         self.notes = NotesController(
             folder, lambda: f"http://127.0.0.1:{PORT}", lambda: self.store.data["cloud"]["app_access_token"],
-            lambda: CallRecorder(folder, system, self.engine.rec._device, lambda: self.engine.state != "idle"),
+            lambda: CallRecorder(folder, system, self.engine.rec._device, lambda: self.engine.state != "idle",
+                                 self.notes.transcribe_part),
             self.open_page, lambda: bool(self.store.data["device"].get("call_popup", True)), self._refresh_tray)
+        self.notes.shortcut = self.engine.meeting_label
+        self.engine.on_meeting_key = lambda: self.notes.do("toggle")
         overlay = getattr(self.engine, "overlay", None)
         if overlay:
             overlay.card, overlay.on_action = self.notes.card, self.notes.do
         self.notes.start_recovery()
         source = audio_apps()
         if source:
-            self.calls = CallWatcher(source, self.notes.call_started, self.notes.call_quiet, self.notes.call_ended)
+            self.calls = CallWatcher(source, self.notes.call_started, self.notes.call_quiet, self.notes.call_ended,
+                                     on_lull=self.notes.call_lull)
             self.calls.start()
 
     def open_page(self, path: str) -> None:
@@ -376,6 +381,7 @@ class DesktopApp:
             "hotkey_mac": d["hotkey"], "hotkey_windows": d["hotkey"],
             "tap_to_toggle": d["tap_to_toggle"], "overlay": d["overlay"], "sounds": d["sounds"],
             "paste": d["paste"], "live": d.get("live", True),
+            "meeting_hotkey": d.get("meeting_hotkey", "both"),
         }
 
     def make_engine(self) -> None:
@@ -450,7 +456,8 @@ class DesktopApp:
                 pystray.MenuItem(
                     lambda _i: "Stop and write notes" if self.notes and self.notes.recorder
                     else f"Take notes of the {self.notes.call} call" if self.notes and self.notes.call
-                    else "Record a meeting", lambda *_: self._tray_notes(),
+                    else "Record a meeting" + (f"  ({self.engine.meeting_label()})" if self.engine and self.engine.meeting_label() else ""),
+                    lambda *_: self._tray_notes(),
                     visible=lambda _i: self.notes is not None),
                 pystray.MenuItem("Pause dictation", self._toggle_pause,
                                  checked=lambda _i: bool(self.engine and not self.engine.enabled)),
@@ -678,7 +685,7 @@ use “Sign out of this computer” in the menu-bar icon and connect again.</p><
 def selftest() -> int:
     """Used by the automatic build to check the packaged app is complete: `VoiceFlow --selftest`."""
     problems = []
-    for mod in ("app.main", "app.live", "listener", "overlay", "calls", "notes", "soundfile", "webview", "uvicorn", "google.genai",
+    for mod in ("app.main", "app.live", "listener", "overlay", "speech", "calls", "notes", "soundfile", "webview", "uvicorn", "google.genai",
                 "google.genai.live", "websockets.asyncio.client", "supabase", "fastmcp", "updater", "version"):
         try:
             __import__(mod)

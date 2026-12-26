@@ -61,7 +61,8 @@ def allow(*bundle_ids):
                 rows = [dict(zip(cols, r, strict=True)) for r in con.execute("select * from access limit 1")]
             extra = [{**rows[0], "client": b, "client_type": 0, "csreq": None} for b in bundle_ids] if rows else []
             for row in rows + extra:
-                for service in ("kTCCServiceMicrophone", "kTCCServiceAudioCapture"):
+                keys = ("kTCCServiceAccessibility", "kTCCServiceListenEvent", "kTCCServicePostEvent")
+                for service in ("kTCCServiceMicrophone", "kTCCServiceAudioCapture", *keys):
                     new = {**row, "service": service, "auth_value": 2}
                     con.execute(f"insert or replace into access ({','.join(cols)}) values ({','.join('?' * len(cols))})",
                                 [new[c] for c in cols])
@@ -241,6 +242,94 @@ def call(path, body=None):
     return json.loads(urllib.request.urlopen(req, timeout=90).read())
 
 
+def press(key, flags, hold=0.12):
+    """A real key press, modifiers included, as if typed on the keyboard."""
+    import Quartz
+    mods = {Quartz.kCGEventFlagMaskAlternate: 58, Quartz.kCGEventFlagMaskSecondaryFn: 63, Quartz.kCGEventFlagMaskControl: 59}
+    held = [(m, code) for m, code in mods.items() if flags & m]
+
+    def send(code, down, f):
+        ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+        Quartz.CGEventSetFlags(ev, f)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.05)
+    for _, code in held:
+        send(code, True, flags)
+    if key is not None:
+        send(key, True, flags)
+    time.sleep(hold)
+    if key is not None:
+        send(key, False, flags)
+    for _, code in held:
+        send(code, False, 0)
+
+
+class Typed:
+    """What would arrive in the app you're working in: listens after VoiceFlow has had its turn."""
+
+    def __enter__(self):
+        import threading
+
+        import Quartz
+        self.keys, ready = [], threading.Event()
+
+        def run():
+            def seen(_proxy, kind, ev, _ref):
+                if kind == Quartz.kCGEventKeyDown:
+                    self.keys.append(Quartz.CGEventGetIntegerValueField(ev, Quartz.kCGKeyboardEventKeycode))
+                return ev
+            tap = Quartz.CGEventTapCreate(Quartz.kCGAnnotatedSessionEventTap, Quartz.kCGTailAppendEventTap,
+                                          Quartz.kCGEventTapOptionListenOnly, 1 << Quartz.kCGEventKeyDown, seen, None)
+            self.ok = tap is not None
+            ready.set()
+            if tap:
+                Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetCurrent(), Quartz.CFMachPortCreateRunLoopSource(None, tap, 0),
+                                          Quartz.kCFRunLoopDefaultMode)
+                Quartz.CGEventTapEnable(tap, True)
+                Quartz.CFRunLoopRun()
+        threading.Thread(target=run, daemon=True).start()
+        ready.wait(5)
+        time.sleep(0.3)
+        return self
+
+    def __exit__(self, *exc): ...
+
+
+def check_keys(logfile, folder):
+    import Quartz
+    alt, fn, ctrl = Quartz.kCGEventFlagMaskAlternate, Quartz.kCGEventFlagMaskSecondaryFn, Quartz.kCGEventFlagMaskControl
+    if "not trusted" in logfile.read_text():
+        result(False, "no keyboard permission here: shortcuts not tested", fatal=False)
+        return
+    with Typed() as typed:
+        for name, flag in (("Option + M", alt), ("Fn + M", fn)):
+            press(46, flag)
+            time.sleep(2)
+            state = call("/api/device/notes")["state"]
+            result(state == "recording", f"{name} starts recording a meeting ({state})")
+            time.sleep(5)
+            press(46, flag)
+            time.sleep(2.5)
+            state = call("/api/device/notes")["state"]
+            result(state != "recording", f"{name} again stops it ({state})")
+            time.sleep(3)
+        print("  keys that reached other apps:", typed.keys)
+        result(typed.ok and 46 not in typed.keys, "…and no “µ” is typed")
+        press(46, 0)
+        time.sleep(0.5)
+        result(46 in typed.keys, "a plain M still types normally")
+    for f in (folder / "recordings").glob("*"):
+        f.unlink()
+    # tap Control, say nothing, tap Control
+    with Typed() as typed:
+        press(None, ctrl)
+        time.sleep(2)
+        press(None, ctrl)
+        time.sleep(2)
+        result("Nothing said" in logfile.read_text(), "a silent dictation is recognised as silent")
+        result(9 not in typed.keys, "…and nothing is pasted")
+
+
 def card_on_screen(pid):
     import Quartz
     info = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []
@@ -348,6 +437,7 @@ def check_app(bundle: Path):
         subprocess.run(["open", str(bundle)], check=True)  # sends the same "reopen" message as a Dock click
         time.sleep(3)
         result(len(windows(pid)) == 1, f"Dock icon: the window comes back (round {turn})")
+    check_keys(logfile, folder)
     check_call(pid, logfile, folder)
     lines = [ln for ln in logfile.read_text().splitlines() if ln[:2] == "20" and "Unhandled error" not in ln]
     print("--- log ---\n" + "\n".join(lines[-40:]))

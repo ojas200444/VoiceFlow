@@ -19,7 +19,7 @@ datas = [
 for pkg in ("fastmcp", "mcp", "certifi", "google.genai"):
     datas += collect_data_files(pkg)
 
-hidden = ["listener", "overlay", "calls", "notes", "soundfile", "updater", "version"]
+hidden = ["listener", "overlay", "speech", "calls", "notes", "soundfile", "updater", "version"]
 for pkg in ("app", "uvicorn", "fastmcp", "mcp", "webview", "pystray", "supabase", "postgrest", "storage3",
             "supabase_auth", "realtime", "google.genai", "markdown_it", "websockets"):
     hidden += collect_submodules(pkg, filter=lambda n: ".cli" not in n and ".tests" not in n, on_error="ignore")

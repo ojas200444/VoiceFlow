@@ -241,14 +241,16 @@ class CallWatcher:
     EVERY = 1.5
     HOLD = {"call": 3.0, "chat": 4.0, "browser": 4.0}          # in use this long before we say so
     HOLD_UNSURE = {"call": 3.0, "chat": 12.0, "browser": 20.0}  # Windows can't tell a voice note from a call
-    END_AFTER = 12.0      # neither recording nor playing for this long = over
+    LULL = 3.0            # not recording, not playing: probably just hung up (on_lull)
+    END_AFTER = 8.0       # neither recording nor playing for this long = over
     QUIET_AFTER = 45.0    # microphone released this long, but still playing = maybe over (or just muted)
     QUIET_UNSURE = 20.0   # Windows: microphone released (it doesn't say whether sound is playing)
 
     def __init__(self, source: Callable[[], list[Activity]], on_start, on_quiet, on_end,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, on_lull: Callable[[], None] = lambda: None):
         self.source, self.clock = source, clock
-        self.on_start, self.on_quiet, self.on_end = on_start, on_quiet, on_end
+        self.on_start, self.on_quiet, self.on_end, self.on_lull = on_start, on_quiet, on_end, on_lull
+        self._lull = False
         self.current: str | None = None
         self._since: dict[str, float] = {}
         self._last_mic = self._last_any = 0.0
@@ -280,12 +282,17 @@ class CallWatcher:
             a = apps.get(self.current)
             if a and a.input:
                 self._last_mic = self._last_any = now
+                self._lull = False
                 if self._asked:  # unmuted after all
                     self._asked = False
                     self.on_start(self.current)
                 return
             if a and a.output:
                 self._last_any = now
+                self._lull = False
+            if self._sure and not self._lull and now - self._last_any >= self.LULL:
+                self._lull = True
+                self.on_lull()
             if self._sure and now - self._last_any >= self.END_AFTER:
                 name, self.current = self.current, None
                 self._since.clear()

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / "desktop_daemon")]
 import notes as N  # noqa: E402
 from calls import MAC_APPS, WIN_APPS, Activity, CallWatcher, identify  # noqa: E402
 
@@ -46,7 +46,11 @@ w.run(600, teams)
 w.run(9, Activity("Microsoft Teams", "call", False, True))     # muted for a moment: nothing happens
 w.run(60, teams)
 assert w.log == [("start", "Microsoft Teams")]
+lulls = []
+w.w.on_lull = lambda: lulls.append(w.t)
+over = w.t
 assert w.run(20)[-1] == ("end", "Microsoft Teams") and len(w.log) == 2
+assert len(lulls) == 1 and lulls[0] - over <= 4.5               # a head start before we're sure
 assert w.run(6, Activity("Zoom", "call", True, True))[-1] == ("start", "Zoom")   # the next call is noticed too
 
 w = World()   # voice note, dictating in a browser, watching a video: not calls
@@ -90,8 +94,19 @@ assert tr.size <= N.Track.KEEP                                   # a backlog doe
 class Backend(BaseHTTPRequestHandler):
     up, got, polls = True, [], 0
 
+    parts, transcripts, parts_ok = [], [], True
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/api/meetings/part":
+            Backend.parts.append(body)
+            offset = float(body.split(b'name="offset"')[1].split(b"\r\n")[2])
+            self.reply(200 if Backend.parts_ok else 503, {"text": f"[{offset:.0f}] words {len(Backend.parts)}"})
+            return
+        if self.path == "/api/meetings/transcript":
+            Backend.transcripts.append(json.loads(body))
+            self.reply(200, {"id": "m2"})
+            return
         self.reply(200 if Backend.up else 503, {"id": "m1"})
         if Backend.up:
             Backend.got.append((self.headers["Authorization"], body))
@@ -114,7 +129,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
 class FakeSource:
-    """Pretend sound of the call: a tone, delivered in real time."""
+    """Pretend voice, delivered in real time."""
 
     def __init__(self, sink, amp=8000):
         self.sink, self.amp, self.on = sink, amp, False
@@ -126,7 +141,8 @@ class FakeSource:
             t0, sent = time.monotonic(), 0
             while self.on:
                 due = int((time.monotonic() - t0) * N.RATE)
-                self.sink((np.sin(np.arange(sent, due) * 0.2) * self.amp).astype(np.int16))
+                at = np.arange(sent, due)   # goes up and down like syllables do
+                self.sink((np.sin(at * 0.2) * (0.15 + 0.85 * np.abs(np.sin(at * 0.0004))) * self.amp).astype(np.int16))
                 sent = due
                 time.sleep(0.05)
         threading.Thread(target=feed, daemon=True).start()
@@ -201,7 +217,7 @@ assert not list(folder.glob("call-*")), "local copy should be gone once it's sav
 
 # offline: the recording stays on this computer and goes up later
 Backend.up, Backend.got = False, []
-c.do("start", auto=False)
+c.do("start")
 assert wait_for(lambda: c.recorder is not None)
 time.sleep(5.6)
 c.do("stop")
@@ -214,6 +230,57 @@ os.utime(kept[0], (time.time() - 600,) * 2)
 Backend.up = True
 c.start_recovery()
 assert wait_for(lambda: Backend.got) and wait_for(lambda: not list(folder.glob("call-*")))
+
+# transcribed while it's going on: at the end only the last bit is left, and no recording is uploaded
+class PartsRecorder(FakeMicRecorder):
+    PART, PART_MAX, PART_MIN = 2, 3, 1
+
+
+c._hide()
+c.make_recorder = lambda: PartsRecorder(folder, FakeSource, transcribe=c.transcribe_part)
+Backend.got, Backend.polls = [], 0
+c.do("toggle")                                       # the keyboard shortcut
+assert wait_for(lambda: c.recorder is not None) and not c._auto
+c.call_started("Zoom")                               # …pressed before joining: still ends with the call
+assert c._auto and wait_for(lambda: len(Backend.parts) >= 2, 12), len(Backend.parts)
+time.sleep(1.5)
+n = len(Backend.parts)
+c.call_lull()
+assert wait_for(lambda: len(Backend.parts) == n + 1, 2), "the lull should send what's there"
+c.call_ended("Zoom")
+assert wait_for(lambda: Backend.transcripts), "no transcript sent"
+sent = Backend.transcripts[0]
+lines = sent["transcript"].splitlines()
+offsets = [int(x[1:x.index("]")]) for x in lines]
+assert len(lines) >= 3 and offsets == sorted(offsets) and offsets[0] == 0 and sent["duration"] > 5, sent
+assert b"words 1" in Backend.parts[1], "each part should know what came before"
+assert wait_for(lambda: not c.busy) and Backend.got == [] and not list(folder.glob("call-*"))
+
+# a part that can't be transcribed: the whole recording is sent instead, nothing is lost
+Backend.parts_ok, Backend.transcripts = False, []
+c.do("toggle")
+assert wait_for(lambda: c.recorder is not None)
+time.sleep(5.5)
+c.do("toggle")
+assert wait_for(lambda: Backend.got, 15) and Backend.transcripts == []
+Backend.parts_ok = True
+assert wait_for(lambda: not c.busy)
+
+# discarded: nothing more leaves this computer
+Backend.got, Backend.parts = [], []
+c.do("start")
+assert wait_for(lambda: c.recorder is not None)
+time.sleep(1.2)
+c.do("discard")
+time.sleep(1)
+assert Backend.parts == [] and Backend.got == [] and not list(folder.glob("call-*"))
+
+# pressed twice by accident
+c.do("toggle")
+assert wait_for(lambda: c.recorder is not None)
+c.do("toggle")
+assert wait_for(lambda: c.card() and c.card()["title"] == "Recording stopped"), c.card()
+c._hide()
 
 # news about finished notes waits for its turn: it must not cover the question about a new call
 c._hide()

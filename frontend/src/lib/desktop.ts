@@ -34,6 +34,7 @@ export interface DeviceSettings {
   sounds: boolean
   live?: boolean
   call_popup?: boolean
+  meeting_hotkey?: 'both' | 'alt' | 'fn' | 'off'
   launch_at_login: boolean
   paste: boolean
   web_url: string

@@ -43,18 +43,19 @@ class GeminiService:
         self._fast_mode: dict[str, int] = {}  # model → index into _fast_configs that the model accepted
 
     # ------------------------------------------------------------------ plumbing
-    async def _generate_meeting(self, contents, config: types.GenerateContentConfig,
-                                fast: bool = False) -> types.GenerateContentResponse:
+    async def _generate_meeting(self, contents, config: types.GenerateContentConfig, fast: bool = False,
+                                models: list[str] | None = None) -> types.GenerateContentResponse:
         """Meeting calls: patient retries, then the backup model(s) if Google is overloaded."""
-        for i, model in enumerate(self.meeting_models):
+        models = models or self.meeting_models
+        for i, model in enumerate(models):
             try:
                 return await self._generate(model, contents, config, fast=fast, attempts=5)
             except Exception as err:
-                last = i == len(self.meeting_models) - 1
+                last = i == len(models) - 1
                 if last or not (is_overloaded(err) or is_daily_quota_error(err)):
                     raise
                 log.warning("%s unavailable (%s); trying %s", model, getattr(err, "code", err),
-                            self.meeting_models[i + 1])
+                            models[i + 1])
         raise RuntimeError("unreachable")
 
     async def _generate(self, model: str, contents, config: types.GenerateContentConfig,
@@ -111,7 +112,7 @@ class GeminiService:
                           terms: list[dict]) -> str:
         """Quick text-only pass (style, Roman script for Hinglish, dictionary spellings)."""
         cfg = types.GenerateContentConfig(
-            system_instruction=prompts.polish_system(profile, app, window, terms),
+            system_instruction=prompts.polish_system(profile, terms),
             temperature=0.2, max_output_tokens=4096,
         )
         t0 = time.monotonic()
@@ -124,7 +125,7 @@ class GeminiService:
     async def clean_dictation(self, audio: bytes, mime: str, profile: str, app: str | None,
                               window: str | None, terms: list[dict]) -> str:
         cfg = types.GenerateContentConfig(
-            system_instruction=prompts.dictation_system(profile, app, window, terms),
+            system_instruction=prompts.dictation_system(profile, terms),
             temperature=0.1,
         )
         contents = [types.Part.from_bytes(data=audio, mime_type=mime), "Dictation audio above. Output the final text."]
@@ -141,7 +142,7 @@ class GeminiService:
         log.info("Gemini dictation: %.2fs for %d KB audio", time.monotonic() - t0, len(audio) // 1024)
         if len(text) >= 2 and text[0] == text[-1] == '"':
             text = text[1:-1].strip()
-        return text
+        return prompts.without_marker(text)
 
     # ------------------------------------------------------------------ meetings
     async def _audio_part(self, audio: bytes, mime: str):
@@ -181,6 +182,16 @@ class GeminiService:
                 except Exception:  # noqa: BLE001
                     log.warning("Could not delete Gemini file %s", file_name)
 
+    async def transcribe_part(self, audio: bytes, mime: str, offset: float, before: str, you: str,
+                              attendees: list[str], owner_name: str, terms: list[dict]) -> str:
+        """A few minutes of a meeting that's still going on. Uses the light model first: the free plan
+        allows it about 500 requests a day, but only about 20 on the model that writes the minutes."""
+        cfg = types.GenerateContentConfig(temperature=0.1, max_output_tokens=16384)
+        contents = [types.Part.from_bytes(data=audio, mime_type=mime),
+                    prompts.part_prompt(attendees, owner_name, before, you, terms)]
+        resp = await self._generate_meeting(contents, cfg, fast=True, models=[self.dictation_model, self.meeting_model])
+        return prompts.shift_times(prompts.without_marker((resp.text or "").strip()), offset)
+
     async def generate_mom(self, title: str, date_str: str, duration: str, template: dict,
                            transcript: str, bookmarks: list[dict]) -> dict:
         cfg = types.GenerateContentConfig(
@@ -189,7 +200,16 @@ class GeminiService:
             response_json_schema=prompts.MOM_SCHEMA,
         )
         prompt = prompts.mom_prompt(title, date_str, duration, template, transcript, bookmarks)
-        resp = await self._generate_meeting(prompt, cfg)
+        # A little thinking is plenty for minutes, and much quicker than the model's default.
+        quick = cfg.model_copy(update={"thinking_config": types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)})
+        t0 = time.monotonic()
+        try:
+            resp = await self._generate_meeting(prompt, quick)
+        except Exception as err:
+            if getattr(err, "code", None) != 400:
+                raise
+            resp = await self._generate_meeting(prompt, cfg)  # this model doesn't have that setting
+        log.info("Minutes written in %.1fs", time.monotonic() - t0)
         return json.loads(resp.text or "{}")
 
     # ---------------------------------------------------------------- ad-hoc ask
