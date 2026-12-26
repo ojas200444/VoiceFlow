@@ -369,6 +369,16 @@ class NotesController:
         with self._lock:
             self._card, self._until = card, time.monotonic() + seconds
 
+    def _show_when_free(self, card: dict, seconds: float) -> None:
+        """News that can wait: never covers a question ("Take notes?") or a recording in progress."""
+        for _ in range(3600):
+            with self._lock:
+                showing = self._card is not None and time.monotonic() < self._until
+                if not showing and self.recorder is None:
+                    self._show(card, seconds)
+                    return
+            time.sleep(1)
+
     def _hide(self) -> None:
         with self._lock:
             self._card = None
@@ -546,12 +556,12 @@ class NotesController:
             if m.get("status") == "completed":
                 self.last_meeting = meeting_id
                 title = str(m.get("title") or "")
-                self._show({"title": "Your notes are ready", "sub": title[:42] + ("…" if len(title) > 42 else ""), "icon": "ok",
+                self._show_when_free({"title": "Your notes are ready", "sub": title[:42] + ("…" if len(title) > 42 else ""), "icon": "ok",
                             "buttons": [("open", "Open", "primary"), ("dismiss", "", "close")]}, 20)
                 return
             if m.get("status") == "failed" and "by itself" not in str(m.get("error") or ""):
                 self.last_meeting = meeting_id
-                self._show({"title": "Notes need another try", "sub": "Your recording is safe", "icon": "warn",
+                self._show_when_free({"title": "Notes need another try", "sub": "Your recording is safe", "icon": "warn",
                             "buttons": [("open", "Open", "primary"), ("dismiss", "", "close")]}, 20)
                 return
 

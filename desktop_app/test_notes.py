@@ -215,6 +215,18 @@ Backend.up = True
 c.start_recovery()
 assert wait_for(lambda: Backend.got) and wait_for(lambda: not list(folder.glob("call-*")))
 
+# news about finished notes waits for its turn: it must not cover the question about a new call
+c._hide()
+c._offered.clear()
+c.call_started("Webex")
+threading.Thread(target=c._show_when_free, args=({"title": "Your notes are ready", "buttons": []}, 5), daemon=True).start()
+time.sleep(1.3)
+assert c.card()["title"] == "Webex call"
+c.do("dismiss")
+assert wait_for(lambda: c.card() and c.card()["title"] == "Your notes are ready")
+c.call_ended("Webex")
+time.sleep(1.2)
+
 # pop-up switched off: calls are noticed (tray menu) but nothing appears
 c.enabled = lambda: False
 c._hide()
@@ -222,6 +234,8 @@ c.call_started("Zoom")
 assert c.card() is None and c.status()["call"] == "Zoom"
 
 # a broken microphone is reported, not crashed on
+c._tell_when_ready = lambda mid: None
+c._hide()
 c.make_recorder = lambda: type("Bad", (N.CallRecorder,), {"_open_mic": lambda self, look_again=False: 1 / 0})(folder, None)
 c.do("start")
 assert wait_for(lambda: c.card() and c.card()["title"] == "Couldn't start recording") and c.recorder is None
