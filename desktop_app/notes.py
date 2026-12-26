@@ -373,8 +373,9 @@ class NotesController:
         """News that can wait: never covers a question ("Take notes?") or a recording in progress."""
         for _ in range(3600):
             with self._lock:
-                showing = self._card is not None and time.monotonic() < self._until
-                if not showing and self.recorder is None:
+                question = (self._card is not None and time.monotonic() < self._until
+                            and any(b[0] in ("start", "stop") for b in self._card["buttons"]))
+                if not question and self.recorder is None:
                     self._show(card, seconds)
                     return
             time.sleep(1)
