@@ -403,7 +403,7 @@ function SpeedRow() {
       </div>
       {slow.length > 0 && (
         <p className="mt-1 text-amber-800">
-          {slow.length} of the last {list.length} couldn't use instant dictation: {slow[slow.length - 1].live_problem || 'unknown reason'}
+          {slow.length} of the last {list.length} couldn't use instant dictation: {slow[slow.length - 1].live_problem === 'slow' ? 'Google was slow to answer' : slow[slow.length - 1].live_problem || 'unknown reason'}
         </p>
       )}
     </div>

@@ -76,6 +76,9 @@ jobs:
           swiftc -O -target arm64-apple-macos12.0 desktop_app/mac/SystemAudio.swift -o desktop_app/mac/vf-sysaudio
           codesign --force --sign - desktop_app/mac/vf-sysaudio
 
+      - name: Test calls and notes
+        run: python desktop_app/test_notes.py
+
       - name: Package app
         run: pyinstaller desktop_app/voiceflow.spec --noconfirm --distpath dist --workpath build
 
@@ -113,6 +116,13 @@ jobs:
             codesign --force --deep --sign - "$APP"
           fi
           codesign -dr - "$APP" || true
+
+      # Opens the packaged app on this Mac: Dock icon, a pretend call from start to finish, Quit.
+      - name: Try the app
+        if: matrix.target == 'mac'
+        run: |
+          python desktop_app/mac/check_mac.py parts
+          python desktop_app/mac/check_mac.py app dist/VoiceFlow.app
 
       - name: Mac downloads
         if: matrix.target == 'mac'

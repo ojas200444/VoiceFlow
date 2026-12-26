@@ -83,7 +83,9 @@ Website → **Settings → Instinct connection** shows both links, ready to copy
 Example end-of-day prompt: *"Open my VoiceFlow feed for today and write my Daily Work Report: meetings with decisions, open action items, and what I worked on, using my dictations."*
 
 ### Recording meetings
-Record from the website in Chrome, Edge, Brave or Arc (or from the app, which opens your browser). The recording uploads straight to your Supabase storage and the minutes are written on the server, so you can close the tab after stopping. If something fails, the meeting page has **Try again**, and the audio is kept until it succeeds.
+**In the app (Mac and Windows):** when a call starts in Teams, Zoom, WhatsApp, FaceTime, Slack or a browser tab, a **Take notes** card appears where the dictation pill sits. Click it and VoiceFlow records you and the others; hanging up finishes the recording and writes the minutes. You can also start from the menu-bar icon or **Record meeting**. The app sees that a call started because another app is using the microphone and playing sound; it doesn't listen before you click. On a Mac this needs macOS 14.4+ and the "System Audio Recording Only" permission (Settings → *Hear the other people on a call* → **Check**). Recordings are written to disk as the call goes on and uploaded afterwards, so a crash or lost connection doesn't lose them. Tell people when you record them.
+
+**On the website:** record in Chrome, Edge, Brave or Arc. The recording uploads straight to your Supabase storage and the minutes are written on the server, so you can close the tab after stopping. If something fails, the meeting page has **Try again**, and the audio is kept until it succeeds.
 
 ---
 
@@ -100,7 +102,7 @@ Record from the website in Chrome, Edge, Brave or Arc (or from the app, which op
 - **Audio never touches Supabase by default.** It goes straight to Gemini and is then dropped. Only text is stored. "Keep the audio file" is an opt-in per meeting. If processing fails, the server keeps the audio temporarily so **Try again** works.
 - **The feed is rendered on the server** rather than as a React page, so an agent browser doesn't need to run JavaScript.
 - **Meetings are processed on the server.** You can close the tab after stopping. Recordings are also backed up in the browser every 5 s, so a crashed tab can be recovered.
-- **Realistic speed:** dictation usually takes about 1–2.5 s on a warm server. A 45-minute meeting takes roughly 1–3 minutes, not 45 s; the slow part is Gemini transcribing a long file.
+- **Speed:** the app keeps a connection to Gemini's live transcription model open and streams your voice while you talk, so most of the wait is Google finishing the text. Settings → *Dictation speed* shows the real time for your last dictations and why any of them were slow. A 45-minute meeting takes roughly 1–3 minutes.
 - **Default shortcut is a tap of Control (Mac) / Right Ctrl (Windows)**, not `Option+Space` / `Alt+Space`. Those combos type a special space on Mac and open the window menu on Windows. Change it in the app's Settings.
 - Two extra tables: `mom_templates` and `app_profiles` (style rules), both editable in the dashboard. The `dictations` table also has a search index, so `search_transcripts` covers dictations too.
 
