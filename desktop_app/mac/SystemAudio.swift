@@ -110,12 +110,8 @@ final class Tap {
     }
 }
 
-guard #available(macOS 14.2, *) else { fail("needs macOS 14.2 or newer") }
-signal(SIGPIPE, SIG_IGN)
-
-let arguments = CommandLine.arguments
-if let at = arguments.firstIndex(of: "--check") {
-    let seconds = Double(arguments.dropFirst(at + 1).first ?? "3") ?? 3
+@available(macOS 14.2, *)
+func listen(for seconds: Double) {
     var frames = 0, peak = 0
     let tap = Tap { samples, count in
         frames += count
@@ -125,22 +121,35 @@ if let at = arguments.firstIndex(of: "--check") {
     Thread.sleep(forTimeInterval: seconds)
     tap.stop()
     print("{\"frames\": \(frames), \"peak\": \(peak)}")
-    exit(0)
 }
 
-let tap = Tap { samples, count in
-    var left = count * 2
-    var at = UnsafeRawPointer(samples)
-    while left > 0 {
-        let n = write(1, at, left)
-        if n <= 0 { exit(0) }  // VoiceFlow is gone
-        left -= n
-        at += n
+@available(macOS 14.2, *)
+func stream() {
+    let tap = Tap { samples, count in
+        var left = count * 2
+        var at = UnsafeRawPointer(samples)
+        while left > 0 {
+            let n = write(1, at, left)
+            if n <= 0 { exit(0) }  // VoiceFlow is gone
+            left -= n
+            at += n
+        }
     }
+    do { try tap.start() } catch let p as Problem { fail(p.text, p.status) } catch { fail("\(error)") }
+    say("READY")
+    var byte: UInt8 = 0
+    while read(0, &byte, 1) > 0 {}  // until VoiceFlow closes the pipe
+    tap.stop()
 }
-do { try tap.start() } catch let p as Problem { fail(p.text, p.status) } catch { fail("\(error)") }
-say("READY")
-var byte: UInt8 = 0
-while read(0, &byte, 1) > 0 {}  // until VoiceFlow closes the pipe
-tap.stop()
-exit(0)
+
+signal(SIGPIPE, SIG_IGN)
+if #available(macOS 14.2, *) {
+    let arguments = CommandLine.arguments
+    if let at = arguments.firstIndex(of: "--check") {
+        listen(for: Double(arguments.dropFirst(at + 1).first ?? "3") ?? 3)
+    } else {
+        stream()
+    }
+} else {
+    fail("needs macOS 14.2 or newer")
+}
