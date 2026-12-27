@@ -232,8 +232,8 @@ def set_launch_at_login(enabled: bool) -> None:
             )
         elif IS_WIN:
             import winreg
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
-                                 0, winreg.KEY_SET_VALUE)
+            key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                     0, winreg.KEY_SET_VALUE)   # (missing on a brand-new Windows account)
             with key:
                 if enabled:
                     winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{sys.executable}" --background')
@@ -244,6 +244,23 @@ def set_launch_at_login(enabled: bool) -> None:
                         pass
     except Exception as err:  # noqa: BLE001
         log.warning("Could not change launch-at-login: %s", err)
+
+
+def window_size() -> tuple[int, int]:
+    """As large as we like it, but never larger than the screen (small Windows laptops)."""
+    width, height = 1180, 820
+    if IS_WIN:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            area = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)   # the screen without the taskbar
+            scale = ctypes.windll.user32.GetDpiForSystem() / 96
+            width = min(width, round((area.right - area.left) / scale) - 24)
+            height = min(height, round((area.bottom - area.top) / scale) - 24)
+        except Exception as err:  # noqa: BLE001
+            log.warning("Screen size unknown: %s", err)
+    return width, height
 
 
 def mac_accessibility_ok(prompt: bool = False) -> bool | None:
@@ -640,11 +657,12 @@ class DesktopApp:
 
         mac_reopen_from_dock(self.show_window)
         api = SetupApi(self)
+        width, height = window_size()
         self.window = webview.create_window(
             APP_NAME,
             html=LOADING_HTML if self.store.paired else SETUP_HTML,
             js_api=api,
-            width=1180, height=820, min_size=(420, 560),
+            width=width, height=height, min_size=(420, min(560, height)),
             hidden=BACKGROUND and self.store.paired,
             background_color="#FAFAF9",
         )

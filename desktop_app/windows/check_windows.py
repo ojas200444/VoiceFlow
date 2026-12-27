@@ -243,21 +243,20 @@ def set_up(repo) -> str:
         why_not(p)
         raise SystemExit("VoiceFlow doesn't open")
     time.sleep(6)
+    left, top, right, bottom = rect(h)
+    area = (ctypes.c_long * 4)()
+    user32.SystemParametersInfoW(0x30, 0, area, 0)
+    result(left >= -8 and top >= -8 and right <= area[2] + 8 and bottom <= area[3] + 8, f"the whole window fits on a small screen {rect(h)} of {list(area)}")
+    from pynput.keyboard import Key
+    middle_x, middle_y = (left + right) // 2, (top + bottom) // 2 + 15
     front(h)
     time.sleep(1)
     picture("setup")
-    left, top, right, bottom = rect(h)
-    from pynput.keyboard import Key
-    # the link was filled in from the clipboard: Tab to the box, Enter
-    tap(Key.tab)
-    tap(Key.enter)
+    click(middle_x, middle_y + 88)     # Connect: the link was filled in from the clipboard
     time.sleep(6)
     picture("google_key")
     set_clipboard(GOOGLE_KEY)
-    front(h)
-    tap(Key.tab)
-    kb, _ = keys()
-    tap(Key.tab)   # past the AI Studio link, into the box
+    click(middle_x, middle_y + 95)     # the box for the Google key
     tap(Key.ctrl_l, "v")
     tap(Key.enter)
     ok = wait_for(lambda: json.loads(urllib.request.urlopen("http://127.0.0.1:47821/api/health", timeout=2).read())["ok"], 90)
@@ -436,6 +435,12 @@ def check_update():
 
 
 def main():
+    for cls in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"):   # the build machine's own terminal is in the way
+        while h := user32.FindWindowW(cls, None):
+            if user32.IsIconic(h) or not user32.IsWindowVisible(h):
+                break
+            user32.ShowWindow(h, 6)
+            time.sleep(0.5)
     install()
     google, repo = pretend_google(), pretend_website()
     mic = microphone()
