@@ -246,9 +246,9 @@ def set_launch_at_login(enabled: bool) -> None:
         log.warning("Could not change launch-at-login: %s", err)
 
 
-def window_size() -> tuple[int, int]:
-    """As large as we like it, but never larger than the screen (small Windows laptops)."""
-    width, height = 1180, 820
+def window_place() -> dict:
+    """As large as we like it, but on Windows never larger than the screen (small laptops), and centred."""
+    width, height, spot = 1180, 820, {}
     if IS_WIN:
         try:
             import ctypes
@@ -258,9 +258,11 @@ def window_size() -> tuple[int, int]:
             scale = ctypes.windll.user32.GetDpiForSystem() / 96
             width = min(width, round((area.right - area.left) / scale) - 24)
             height = min(height, round((area.bottom - area.top) / scale) - 24)
+            spot = {"x": round(((area.left + area.right) / scale - width) / 2),
+                    "y": round(((area.top + area.bottom) / scale - height) / 2)}
         except Exception as err:  # noqa: BLE001
             log.warning("Screen size unknown: %s", err)
-    return width, height
+    return {"width": width, "height": height, "min_size": (420, min(560, height)), **spot}
 
 
 def mac_accessibility_ok(prompt: bool = False) -> bool | None:
@@ -657,12 +659,11 @@ class DesktopApp:
 
         mac_reopen_from_dock(self.show_window)
         api = SetupApi(self)
-        width, height = window_size()
         self.window = webview.create_window(
             APP_NAME,
             html=LOADING_HTML if self.store.paired else SETUP_HTML,
             js_api=api,
-            width=width, height=height, min_size=(420, min(560, height)),
+            **window_place(),
             hidden=BACKGROUND and self.store.paired,
             background_color="#FAFAF9",
         )
@@ -815,6 +816,12 @@ def selftest() -> int:
         pass  # the server answered, so the secure connection itself worked
     except Exception as err:  # noqa: BLE001
         problems.append(f"https: {err}")
+    try:  # Windows has no time-zone list of its own: without ours, nothing works there
+        from zoneinfo import ZoneInfo
+        for zone in ("Asia/Kolkata", "America/Los_Angeles"):
+            ZoneInfo(zone)
+    except Exception as err:  # noqa: BLE001
+        problems.append(f"time zones: {err}")
     if IS_MAC and getattr(sys, "frozen", False) and not (resource_dir() / "vf-sysaudio").exists():
         problems.append("the call-audio helper (vf-sysaudio) is missing")
     if IS_WIN:

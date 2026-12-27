@@ -221,13 +221,18 @@ open "$T"
     def _install_windows(self, setup: Path, quietly: bool = False) -> None:
         exe = Path(sys.executable).resolve()
         script = self.folder / "apply.cmd"
-        script.write_text(
-            "@echo off\r\nchcp 65001 >nul\r\n"   # folder names in any language
-            f":wait\r\ntasklist /FI \"PID eq {os.getpid()}\" | find \"{os.getpid()}\" >nul && "
-            "(ping -n 2 127.0.0.1 >nul & goto wait)\r\n"   # ("timeout" refuses to run without a console)
-            f"\"{setup}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n"
-            f"if %ERRORLEVEL%==0 del \"{self.folder / 'pending.json'}\"\r\n"
-            f"start \"\" \"{exe}\"{' --background' if quietly else ''}\r\n", encoding="utf-8", newline=""
-        )
+        # Windows' own tools by their full names: other programs may put a different "find" in front
+        sys32, pid = r"%SystemRoot%\System32", os.getpid()
+        lines = [
+            "@echo off",
+            "chcp 65001 >nul",   # folder names in any language
+            ":wait",
+            f'{sys32}\\tasklist.exe /FI "PID eq {pid}" /NH | {sys32}\\find.exe "{pid}" >nul',
+            f"if not errorlevel 1 ({sys32}\\ping.exe -n 2 127.0.0.1 >nul & goto wait)",
+            f'"{setup}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS "/LOG={self.folder / 'install.log'}"',
+            f'if not errorlevel 1 del "{self.folder / 'pending.json'}"',
+            f'start "" "{exe}"{" --background" if quietly else ""}',
+        ]
+        script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8", newline="")
         flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_PROCESS_GROUP | NO_WINDOW
         subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True)

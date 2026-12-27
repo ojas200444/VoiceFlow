@@ -12,6 +12,7 @@ dependencies = [
     "supabase>=2.34,<3",
     "fastmcp>=4.2,<5",
     "markdown-it-py>=3.0",
+    "tzdata>=2025.2",
 ]
 
 [tool.vercel]

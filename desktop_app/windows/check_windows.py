@@ -100,6 +100,8 @@ def pretend_google():
 
 
 def pretend_website():
+    from fastapi import Request
+
     import app.main as main
     from app.config import Settings
     from tests.test_app import FakeGemini, FakeRepo
@@ -110,7 +112,17 @@ def pretend_website():
     repo = FakeRepo()
     s = Settings(owner_name="Ojas", app_access_token="owner-key", gemini_api_key="OWNERS-GOOGLE-KEY", frontend_dist="/nonexistent",
                  public_base_url=f"http://127.0.0.1:{SITE}", _env_file=None)
-    serve(main.create_app(repo=repo, gemini=FakeGemini(), settings=s), SITE)
+    web = main.create_app(repo=repo, gemini=FakeGemini(), settings=s)
+
+    async def upload_link(self, path):
+        return f"http://127.0.0.1:{SITE}/upload/{path}"
+    FakeRepo.recording_upload_url = upload_link
+
+    @web.put("/upload/{path}")
+    async def upload(path: str, request: Request):
+        FakeRepo.files[path] = await request.body()
+        return {}
+    serve(web, SITE)
     return repo
 
 
@@ -378,9 +390,11 @@ def check_call(key, mic, speech):
     seen = wait_for(lambda: state(key)["call"], 15)
     if not seen:
         from calls import WindowsMicApps
-        print("  audio apps:", vars(WindowsMicApps()))
+        print("  using the microphone:", WindowsMicApps()._in_use(), "| Zoom running:", p.poll() is None)
+        r = subprocess.run(["reg", "query", "HKCU\\" + WindowsMicApps.KEY, "/s"], capture_output=True, text=True)
+        print(r.stdout[-2500:])
     if not result(seen == "Zoom", f"a call in another app is noticed ({seen})"):
-        p.wait()
+        print("  Zoom said:", p.communicate()[0])
         return
     time.sleep(1.5)
     picture("call_card")
@@ -429,6 +443,11 @@ def check_update():
     for pid in old:
         subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
     fresh = wait_for(lambda: "Ready." in log_text()[stamp:], 180, 1)
+    if not fresh:
+        for name in ("apply.cmd", "install.log"):
+            f = folder / name
+            print(f"--- {name} ---\n", f.read_text(encoding="utf-8", errors="replace")[-5000:] if f.exists() else "missing")
+        print("  processes:", running())
     result(bool(fresh) and running() and running() != old, "then it installs, starts again and is ready")
     result(not (folder / "pending.json").exists(), "…and is marked as done")
     result(not window("VoiceFlow"), "…in the tray, without a window popping up")
