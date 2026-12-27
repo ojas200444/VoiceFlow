@@ -19,6 +19,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from fastapi import FastAPI, Request
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path[:0] = [str(ROOT / "desktop_app"), str(ROOT / "desktop_daemon"), str(ROOT / "backend")]
@@ -74,7 +76,6 @@ def serve(app, port):
 
 
 def pretend_google():
-    from fastapi import FastAPI, Request
     api = FastAPI()
     api.state.asked = []
 
@@ -100,8 +101,6 @@ def pretend_google():
 
 
 def pretend_website():
-    from fastapi import Request
-
     import app.main as main
     from app.config import Settings
     from tests.test_app import FakeGemini, FakeRepo
@@ -380,13 +379,22 @@ def check_meeting(key, mic, speech):
     result(typed_text() == before, "…and no “m” is typed")
 
 
+def pretend_zoom(seconds, speech):
+    """A program called Zoom.exe that uses the microphone and plays the other side of the call."""
+    import shutil
+    zoom = Path(sys.base_prefix) / "Zoom.exe"
+    shutil.copy(Path(sys.base_prefix) / "python.exe", zoom)
+    code = ("import sys, time, winsound, sounddevice as sd\n"
+            "with sd.InputStream(samplerate=16000, channels=1, dtype='int16'):\n"
+            "    winsound.PlaySound(sys.argv[2], winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)\n"
+            "    time.sleep(float(sys.argv[1]))\n")
+    return subprocess.Popen([str(zoom), "-c", code, str(seconds), str(speech)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
 def check_call(key, mic, speech):
     if not mic:
         return
-    zoom = Path(os.environ["TEMP"]) / "Zoom.exe"
-    csc = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    subprocess.run([csc, "/nologo", f"/out:{zoom}", str(HERE / "Zoom.cs")], check=True)
-    p = subprocess.Popen([str(zoom), "32", str(speech)], stdout=subprocess.PIPE, text=True)
+    p = pretend_zoom(32, speech)
     seen = wait_for(lambda: state(key)["call"], 15)
     if not seen:
         from calls import WindowsMicApps
@@ -444,7 +452,7 @@ def check_update():
         subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
     fresh = wait_for(lambda: "Ready." in log_text()[stamp:], 180, 1)
     if not fresh:
-        for name in ("apply.cmd", "install.log"):
+        for name in ("apply.log", "install.log"):
             f = folder / name
             print(f"--- {name} ---\n", f.read_text(encoding="utf-8", errors="replace")[-5000:] if f.exists() else "missing")
         print("  processes:", running())

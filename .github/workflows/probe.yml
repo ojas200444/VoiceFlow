@@ -1,0 +1,23 @@
+name: probe
+on:
+  push:
+    branches: [win-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -q sounddevice numpy fastapi psutil
+      - shell: pwsh
+        run: |
+          git clone -q --depth 1 https://github.com/LABSN/sound-ci-helpers.git
+          ./sound-ci-helpers/windows/setup_sound.ps1
+      - run: python desktop_app/windows/probe.py
+        env:
+          PYTHONIOENCODING: utf-8
