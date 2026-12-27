@@ -1,20 +1,43 @@
 import os, subprocess, sys, time
 from pathlib import Path
 R=Path.cwd(); sys.path[:0]=[str(R/"desktop_app"),str(R/"desktop_app/windows"),str(R/"desktop_daemon"),str(R/"backend")]
-T=Path(os.environ["TEMP"])/"probe dir é"; T.mkdir(exist_ok=True)
-src=T/"d.cs"; src.write_text('using System;using System.IO;class D{static void Main(string[] a){File.AppendAllText(Environment.GetCommandLineArgs()[0]+".txt",string.Join("|",a)+"\\n");}}')
-csc=r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-for n in ("setup","app"): subprocess.run([csc,"/nologo",f"/out:{T/(n+'.exe')}",str(src)],check=True)
-victim=subprocess.Popen(["ping","-n","60","127.0.0.1"],stdout=subprocess.DEVNULL)
-from updater import Updater
-u=Updater("0","",T,None); (u.folder/"pending.json").write_text("{}")
-e,g=sys.executable,os.getpid; sys.executable,os.getpid=str(T/"app.exe"),lambda:victim.pid
-u._install_windows(T/"setup.exe",quietly=True); sys.executable,os.getpid=e,g
-time.sleep(4); print("before:",[f.name for f in T.glob("*.txt")]); victim.kill(); time.sleep(8)
-print("after:",{f.name:f.read_text() for f in T.glob("*.txt")},"pending:",(u.folder/"pending.json").exists())
-print("apply.log:",(u.folder/"apply.log").read_text(errors="replace"))
 sys.argv=["x","y"]
 import check_windows as C
-sp=C.speech_file(); p=C.pretend_zoom(9,sp); time.sleep(5)
 from calls import WindowsMicApps
-print("mic apps:",WindowsMicApps()._in_use(),[a for a in WindowsMicApps()()]); print("zoom:",p.communicate()[0]); print("later:",WindowsMicApps()._in_use())
+import winreg
+KEY=WindowsMicApps.KEY
+def dump(root):
+    out={}
+    for path in (KEY,KEY+"\\NonPackaged"):
+        try: k=winreg.OpenKey(root,path)
+        except OSError as e: out[path[-12:]]=str(e); continue
+        i=0
+        while True:
+            try: n=winreg.EnumKey(k,i)
+            except OSError: break
+            i+=1
+            try:
+                with winreg.OpenKey(k,n) as s: out[n[-30:]]=(winreg.QueryValueEx(s,"LastUsedTimeStart")[0],winreg.QueryValueEx(s,"LastUsedTimeStop")[0])
+            except OSError: out[n[-30:]]=None
+    return out
+sp=C.speech_file(); t0=time.monotonic(); p=C.pretend_zoom(14,sp)
+for i in range(18):
+    print(round(time.monotonic()-t0,1),"HKCU",dump(winreg.HKEY_CURRENT_USER)); time.sleep(1)
+print("HKLM",dump(winreg.HKEY_LOCAL_MACHINE)); print("zoom:",p.communicate()[0])
+print(subprocess.run(["reg","query","HKU"],capture_output=True,text=True).stdout)
+# the other way: Windows' own list of recording sessions
+try:
+    from pycaw.pycaw import AudioUtilities, IAudioSessionManager2, IAudioSessionControl2
+    import comtypes
+    p=C.pretend_zoom(6,sp); time.sleep(3)
+    enum=AudioUtilities.GetDeviceEnumerator()
+    for flow,name in ((1,"capture"),(0,"render")):
+        col=enum.EnumAudioEndpoints(flow,1)
+        for i in range(col.GetCount()):
+            d=col.Item(i); m=d.Activate(IAudioSessionManager2._iid_,comtypes.CLSCTX_ALL,None).QueryInterface(IAudioSessionManager2)
+            se=m.GetSessionEnumerator()
+            for j in range(se.GetCount()):
+                c=se.GetSession(j).QueryInterface(IAudioSessionControl2); print(name,i,"pid",c.GetProcessId(),"state",c.GetState(),"zoom pid",p.pid)
+    p.wait()
+except Exception as e:
+    import traceback; traceback.print_exc()

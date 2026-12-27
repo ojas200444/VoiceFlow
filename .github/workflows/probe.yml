@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install -q sounddevice numpy fastapi psutil
+      - run: python -m pip install -q sounddevice numpy fastapi psutil pycaw comtypes
       - shell: pwsh
         run: |
           git clone -q --depth 1 https://github.com/LABSN/sound-ci-helpers.git
