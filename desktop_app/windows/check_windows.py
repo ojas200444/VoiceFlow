@@ -353,6 +353,22 @@ def check_dictation(key, mic, speech, google):
     result(typed_text().count("Thursday") == 2, "holding the key works too, and pastes once")
 
 
+def check_stuck_keys(mic):
+    """Typing "?" and letting go of Shift first used to switch the hotkey off for good."""
+    if not mic:
+        return
+    from pynput.keyboard import Key
+    for vk, up in ((0x10, 0), (0xBF, 0), (0x10, 2), (0xBF, 2)):   # Shift, the /? key
+        user32.keybd_event(vk, 0, up, 0)
+        time.sleep(0.05)
+    before = log_text().count("tap again")
+    tap(Key.ctrl_r)
+    time.sleep(1.5)
+    result(log_text().count("tap again") == before + 1, "the hotkey still works after typing “?”")
+    tap(Key.esc)
+    time.sleep(0.5)
+
+
 def state(key):
     return call(47821, "/api/device/notes", key)
 
@@ -483,7 +499,8 @@ def main():
     result(mic, "there is a (virtual) microphone to test with", fatal=False)
     speech = speech_file()
     key = set_up(repo)
-    for step in (check_log, lambda: check_dictation(key, mic, speech, google), lambda: check_meeting(key, mic, speech),
+    for step in (check_log, lambda: check_dictation(key, mic, speech, google), lambda: check_stuck_keys(mic),
+                 lambda: check_meeting(key, mic, speech),
                  lambda: check_call(key, mic, speech), check_window, check_log, check_update):
         try:
             step()

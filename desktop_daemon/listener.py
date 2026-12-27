@@ -301,6 +301,12 @@ def key_name(key) -> str:
     return str(key)
 
 
+def key_code(key) -> int | None:
+    """Which physical key it is. Unlike its name, this is the same when it goes down and when it comes up."""
+    vk = getattr(key, "vk", None)
+    return vk if vk is not None else getattr(getattr(key, "value", None), "vk", None)
+
+
 def in_combo(name: str, combo: set[str]) -> bool:
     """Is this pressed key part of the hotkey? ("ctrl_l" counts for a generic "ctrl")."""
     return name in combo or any(
@@ -430,15 +436,19 @@ class App:
         self.kb = keyboard.Controller()
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pressed: set[str] = set()
+        self._codes: dict[int, str] = {}      # physical key → the name it went down with
+        self._down_at: dict[str, float] = {}  # name → when it (last) went down
         self.active = False         # hotkey currently held
         self.state = "idle"         # idle | holding | hands_free | busy
         self.press_at = 0.0
+        self._let_go_at: float | None = None   # when a release was missed: roughly when it happened
         self.last_tap = 0.0
         self.cancelled = False
         self.context: tuple[str | None, str | None] = (None, None)
         self.live: LiveStream | None = None
         self.on_meeting_key = lambda: None   # set by the desktop app: start / stop meeting notes
         self._m_down = False
+        self._m_at = 0.0
         self._keyq: queue.Queue | None = None
         self.keyboard_listener = None
         self._context_thread: threading.Thread | None = None
@@ -459,26 +469,28 @@ class App:
     # idle — waking the microphone is slow. So callbacks only queue the key; a worker thread
     # does the actual work (start recording, etc.).
     def on_press(self, key):
-        self._dispatch(self._key_down, key_name(key))
+        self._dispatch(self._key_down, key_name(key), key_code(key))
 
     def on_release(self, key):
-        self._dispatch(self._key_up, key_name(key))
+        self._dispatch(self._key_up, key_name(key), key_code(key))
 
-    def _dispatch(self, fn, name: str) -> None:
+    def _dispatch(self, fn, *args) -> None:
         if self._keyq is not None:
-            self._keyq.put((fn, name))
+            self._keyq.put((fn, args))
         else:  # tests / not started yet: run inline
-            fn(name)
+            fn(*args)
 
     def _key_worker(self) -> None:
         while True:
-            fn, name = self._keyq.get()
+            fn, args = self._keyq.get()
             try:
-                fn(name)
+                fn(*args)
             except Exception:  # noqa: BLE001 — never let one bad key stop the hotkey
                 log.exception("Key handling failed")
 
     def _fn_down(self, _name: str = "fn") -> None:
+        if "fn" in self.pressed and self.state != "holding":
+            self._key_up("fn")   # going down again: we missed it coming up
         if "fn" not in self.pressed:
             self._key_down("fn")
 
@@ -509,7 +521,8 @@ class App:
         flags = Quartz.CGEventGetFlags(event)
         if not self._meeting_combo({k for k, bit in self._MAC_MODS.items() if flags & bit}):
             return False
-        if not self._m_down:  # holding the keys down counts once
+        again = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat)
+        if not self._m_down or not again:  # holding the keys down counts once
             self._m_down = True
             self._dispatch(self._meeting_key, "meeting")
         return True
@@ -526,7 +539,9 @@ class App:
             if data.flags & 0x20:
                 held.add("alt")
             ours = self._meeting_combo(held)
-            if ours and not self._m_down:
+            now, before = time.monotonic(), self._m_at
+            self._m_at = now
+            if ours and (not self._m_down or now - before > 1.2):   # holding the keys down counts once
                 self._m_down = True
                 self._dispatch(self._meeting_key, "meeting")
                 # an unused key in between, or letting go of Alt would open the window's menu
@@ -596,30 +611,74 @@ class App:
         return None
 
     def _release_watchdog(self) -> None:
-        missed, seen_down, hold = 0, False, None
+        missed, let_go, hold = 0, 0.0, None
+        reports = False   # does this keyboard tell us here that the hotkey is held?
         while True:
             time.sleep(0.15)
-            if self.state != "holding" or not self.active:
-                missed, seen_down, hold = 0, False, None
+            if not self.active and not any(in_combo(k, self.combo) for k in list(self.pressed)):
+                missed, hold = 0, None
                 continue
             if hold != self.press_at:  # a new press: start over
-                missed, seen_down, hold = 0, False, self.press_at
-            held = [self._physically_down(k) for k in self.combo]
+                missed, let_go, hold = 0, self.press_at, self.press_at   # (not seen held at all: a quick tap)
+            held = [self._physically_down(k) for k in list(self.combo)]
             if None in held:
                 continue
             if all(held):
-                seen_down, missed = True, 0
+                reports, let_go, missed = True, time.monotonic() + 0.15, 0
                 continue
-            # Only trust this check once it has seen the key held during this press, so a
-            # keyboard that doesn't report the key here can never cut a dictation short.
-            if not seen_down:
+            # While you're talking, only trust this once this keyboard has shown that it reports the
+            # key, so one that doesn't can never cut a dictation short.
+            if self.state == "holding" and not reports:
                 continue
             missed += 1
             if missed >= 3:  # released ~0.5 s ago and the key-up never arrived
-                log.warning("Hotkey release was missed — finishing the dictation")
-                missed, seen_down = 0, False
-                for k in list(self.combo):
-                    self._dispatch(self._key_up, k)
+                log.warning("Hotkey release was missed; carrying on without it")
+                self._dispatch(self._hotkey_let_go, let_go)
+                missed = 0
+
+    def _hotkey_let_go(self, at: float) -> None:
+        """The hotkey isn't held any more (since about `at`), though nobody told us."""
+        self._let_go_at = at
+        try:
+            for k in [k for k in self.pressed if in_combo(k, self.combo)] or list(self.combo):
+                self._key_up(k)
+        finally:
+            self._let_go_at = None
+
+    # -- keys that seem stuck ----------------------------------------------------------------
+    # The hotkey only counts on its own (Ctrl+C is not a dictation), so one other key that we wrongly
+    # believe is held would switch it off for good. Releases do get lost: password fields and the lock
+    # screen hide them. So before ignoring the hotkey, look at the keyboard itself.
+    def _really_held(self, code: int) -> bool | None:
+        """Is this physical key down right now? None = can't tell."""
+        try:
+            if IS_MAC:
+                import Quartz  # type: ignore
+                return bool(Quartz.CGEventSourceKeyState(Quartz.kCGEventSourceStateHIDSystemState, code))
+            if IS_WIN:
+                import ctypes
+                return bool(ctypes.windll.user32.GetAsyncKeyState(code) & 0x8000)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _forget(self, name: str) -> None:
+        self.pressed.discard(name)
+        self._down_at.pop(name, None)
+        for code in [c for c, n in self._codes.items() if n == name]:
+            del self._codes[code]
+
+    def _forget_stuck_keys(self) -> None:
+        now = time.monotonic()
+        codes = {n: c for c, n in self._codes.items()}
+        stuck = []
+        for name in [n for n in self.pressed if not in_combo(n, self.combo)]:
+            held = self._really_held(codes[name]) if name in codes else None
+            if held is False or (held is None and now - self._down_at.get(name, 0.0) > 5):
+                stuck.append(name)
+                self._forget(name)
+        if stuck:   # how many, never which: that would be what you typed
+            log.warning("%d key(s) seemed held but weren't; the hotkey works again", len(stuck))
 
     def _reenable_tap(self, why: str) -> None:
         tap = getattr(self.keyboard_listener, "_vf_tap", None) if self.keyboard_listener else None
@@ -644,7 +703,7 @@ class App:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _key_down(self, name: str):
+    def _key_down(self, name: str, code: int | None = None):
         if name == "vk63":
             return  # Fn is handled in mac_intercept
         if name == "esc" and self.state == "hands_free":
@@ -653,19 +712,30 @@ class App:
             self._reset()
             log.info("Dictation cancelled")
             return
+        if code is not None:
+            if self._codes.get(code, name) != name:
+                self._forget(self._codes[code])
+            self._codes[code] = name
         self.pressed.add(name)
+        self._down_at[name] = time.monotonic()
         if not self.enabled:
             return
         if self.active and self.state == "holding" and self.single_key and not in_combo(name, self.combo):
             self.cancelled = True  # e.g. Right-Option + e for an accent: not a dictation
             return
         others_held = self.single_key and any(not in_combo(p, self.combo) for p in self.pressed)
+        if others_held and not self.active and in_combo(name, self.combo):
+            self._forget_stuck_keys()
+            others_held = any(not in_combo(p, self.combo) for p in self.pressed)
         if not self.active and not others_held and matches(self.pressed, self.combo):
             self.active = True
             self._hotkey_down()
 
-    def _key_up(self, name: str):
-        self.pressed.discard(name)
+    def _key_up(self, name: str, code: int | None = None):
+        # The same key can come up under another name: "?" goes down, Shift is let go, "/" comes up.
+        if code in self._codes:
+            self._forget(self._codes[code])
+        self._forget(name)
         if self.active and not matches(self.pressed, self.combo):
             self.active = False
             if self.enabled:
@@ -712,7 +782,7 @@ class App:
     def _hotkey_up(self):
         if self.state != "holding":
             return
-        now = time.monotonic()
+        now = self._let_go_at or time.monotonic()
         held = now - self.press_at
         if self.cancelled:
             self.rec.stop()
@@ -898,6 +968,8 @@ class App:
         self.combo = parse_hotkey(self.cfg["hotkey_mac"] if IS_MAC else self.cfg["hotkey_windows"])
         self.single_key = len(self.combo) == 1
         self.pressed.clear()
+        self._codes.clear()
+        self._down_at.clear()
         self.active = False
         self.session.headers["Authorization"] = f"Bearer {self.cfg['access_token']}"
 

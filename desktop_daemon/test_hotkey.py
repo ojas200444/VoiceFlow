@@ -132,4 +132,46 @@ app9.rec.speech = None; L.Recorder.speech = staticmethod(lambda w, r: L.speech_s
 app9._process(wav(np.random.default_rng(0).normal(0, 25, 32000)), 2.0, Live()); assert pasted == [] and Live.cancelled == 1 and app9.state == "idle"
 t = np.arange(32000) / 16000; app9._process(wav(3000 * np.sin(2 * np.pi * 300 * t) * np.abs(np.sin(9 * t))), 2.0, Live()); assert pasted == ["hello"] and Live.said[0] > 0.5
 
+# 15. A missed release must never leave the hotkey dead (it used to need a restart, or changing the key)
+def fresh(spec, really=None):
+    a = L.App(dict(cfg, hotkey_mac=spec, hotkey_windows=spec, tap_to_toggle=True, live=False)); a.done = []
+    a._finish = lambda: (a.done.append(a.state), a.rec.stop(), a._reset())
+    a._really_held = really or (lambda code: None)
+    return a
+def works(a, key):
+    """Tap to start, tap to finish."""
+    n, seen = len(a.done), []
+    for _ in range(2):
+        if key == "fn": a._fn_down(); a._key_up("fn")
+        else: a.on_press(key); a.on_release(key)
+        seen.append(a.state)
+    return seen == ["hands_free", "idle"] and len(a.done) == n + 1 and a.state == "idle"
+# typing "?" quickly: Shift is let go first, so the same key comes back up as "/"
+for spec, key in (("ctrl", Key.ctrl), ("fn", "fn"), ("alt_r", Key.alt_r)):
+    a = fresh(spec)
+    a.on_press(Key.shift); a.on_press(KeyCode("?", 44)); a.on_release(Key.shift); a.on_release(KeyCode("/", 44))
+    assert works(a, key) and not a.pressed and not a._codes, (spec, a.pressed)
+    a.on_press(KeyCode("e", 14)); a.on_press(KeyCode("\u00b4", 14)); a.on_release(KeyCode("e", 14)); assert works(a, key)
+# a release that never arrives (password field, lock screen): the keyboard itself says it isn't held
+a = fresh("ctrl", lambda code: False); a.on_press(KeyCode("x", 7)); a.on_press(Key.cmd); a._codes[55] = "cmd_l"
+assert works(a, Key.ctrl) and not a.pressed
+a = fresh("ctrl"); a.on_press(KeyCode("x", 7)); a._down_at["x"] -= 6; assert works(a, Key.ctrl)   # …or it was very long ago
+# but a key that really is held still means "not a dictation"
+a = fresh("ctrl", lambda code: True); a.on_press(KeyCode("x", 7)); a.on_press(Key.ctrl); assert a.state == "idle"
+a.on_release(Key.ctrl); a.on_release(KeyCode("x", 7)); assert works(a, Key.ctrl)
+# the hotkey's own release is missed: at the second tap, after the stop button, and during a quick first tap
+for spec, name in (("fn", "fn"), ("ctrl", "ctrl_l")):
+    down = {"now": False}
+    a = fresh(spec); a._physically_down = lambda k, d=down: d["now"]
+    _t.Thread(target=a._release_watchdog, daemon=True).start()
+    a._key_down(name); a._key_up(name); a._key_down(name); assert a.done == ["hands_free"] and a.active
+    time.sleep(0.9); assert not a.active and not a.pressed
+    a._key_down(name); a.stop_from_pill(); time.sleep(0.9); assert not a.pressed and not a.active and a.state == "idle"
+    down["now"] = True; a._key_down(name); time.sleep(0.4); down["now"] = False; time.sleep(0.9)
+    assert a.done[-1] == "holding" and a.state == "idle" and not a.pressed, (spec, a.done, a.state)   # held, then let go: finished
+    n = len(a.done); a._key_down(name); time.sleep(0.9)                                     # a quick tap: still listening
+    assert a.state == "hands_free" and len(a.done) == n and not a.active, (spec, a.state)
+    a._key_down(name); a._key_up(name); assert a.done[-1] == "hands_free" and a.state == "idle"
+a = fresh("fn"); a.pressed.add("fn"); assert works(a, "fn")
+
 print("hotkey state machine OK")

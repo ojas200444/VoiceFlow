@@ -352,6 +352,28 @@ def check_keys(logfile, folder):
             press(53, 0)  # Esc: don't leave a dictation open for the next check
 
 
+def check_stuck_keys(logfile):
+    """Typing "?" and letting go of Shift first used to switch the hotkey off for good."""
+    import Quartz
+    shift, ctrl = Quartz.kCGEventFlagMaskShift, Quartz.kCGEventFlagMaskControl
+    if "not trusted" in logfile.read_text():
+        return
+
+    def send(code, down, flags):
+        ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+        Quartz.CGEventSetFlags(ev, flags)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.05)
+    for code, down, flags in ((56, True, shift), (44, True, shift), (56, False, 0), (44, False, 0)):
+        send(code, down, flags)
+    before = logfile.read_text().count("tap again")
+    press(None, ctrl)
+    time.sleep(1.5)
+    result(logfile.read_text().count("tap again") == before + 1, "the hotkey still works after typing “?”")
+    press(53, 0)
+    time.sleep(1)
+
+
 def card_on_screen(pid):
     import Quartz
     info = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []
@@ -460,6 +482,7 @@ def check_app(bundle: Path):
         time.sleep(3)
         result(len(windows(pid)) == 1, f"Dock icon: the window comes back (round {turn})")
     check_keys(logfile, folder)
+    check_stuck_keys(logfile)
     check_call(pid, logfile, folder)
     lines = [ln for ln in logfile.read_text().splitlines() if ln[:2] == "20" and "Unhandled error" not in ln]
     print("--- log ---\n" + "\n".join(lines[-40:]))
