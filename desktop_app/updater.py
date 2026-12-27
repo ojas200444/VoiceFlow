@@ -234,5 +234,7 @@ open "$T"
             f'start "" "{exe}"{" --background" if quietly else ""}',
         ]
         script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8", newline="")
-        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_PROCESS_GROUP | NO_WINDOW
-        subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True)
+        flags = 0x00000200 | 0x08000000  # NEW_PROCESS_GROUP | NO_WINDOW (a hidden console, which its tools need)
+        with open(self.folder / "apply.log", "w") as out:
+            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
