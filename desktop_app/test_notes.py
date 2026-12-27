@@ -68,6 +68,56 @@ assert w.run(9, Activity("Edge", "browser", True, None, hint=True)) == [("start"
 w.run(30)
 assert w.log[-1] == ("quiet", "Edge") and w.w.current is None
 
+
+# ---------------------------------------------------------------- Windows: microphone from the privacy record, sound from the mixer
+from calls import WindowsMicApps  # noqa: E402
+
+
+class PretendWindows(World):
+    """using / playing are changed by the test, as apps would."""
+
+    def __init__(self):
+        super().__init__()
+        self.using, self.chains, self.broken = [], [], False
+        me = self
+
+        class Mixer:
+            def playing(self):
+                if me.broken:
+                    raise OSError("no mixer")
+                return me.chains
+        self.apps_now = WindowsMicApps(Mixer(), clock=lambda: self.t)
+        self.apps_now._in_use, self.apps_now._titles = (lambda: self.using), (lambda: "")
+        self.w.source = self.apps_now
+
+    def live(self, seconds, using=(), playing=()):
+        self.using, self.chains = list(using), list(playing)
+        for _ in range(int(seconds / 1.5)):
+            self.t += 1.5
+            self.w.tick()
+        return self.log
+
+
+TEAMS, HELPER = "MSTeams_8wekyb3d8bbwe", ["msedgewebview2.exe", "ms-teams.exe", "svchost.exe"]
+p = PretendWindows()
+assert p.live(6, [TEAMS], [HELPER]) == [("start", "Microsoft Teams")]
+p.live(300, [TEAMS], [HELPER])
+p.live(30, [], [HELPER])                         # microphone let go while muted: the call still has sound
+assert len(p.log) == 1
+assert p.live(12)[-1] == ("end", "Microsoft Teams") and len(p.log) == 2          # hung up: over within seconds, no question
+p = PretendWindows()                             # sound only starts later (waiting in the lobby)
+p.live(30, [TEAMS])
+assert p.live(30, [TEAMS], [HELPER]) == [("start", "Microsoft Teams")] and p.live(12)[-1] == ("end", "Microsoft Teams")
+p = PretendWindows()                             # the mixer never answers: careful, as before
+p.broken = True
+assert p.live(60, [TEAMS]) == [("start", "Microsoft Teams")] and p.live(30)[-1] == ("quiet", "Microsoft Teams")
+p = PretendWindows()                             # VoiceFlow's own window recording isn't "Edge"; a WhatsApp voice note isn't a call
+assert p.live(60, [r"C:#Edge#msedgewebview2.exe".rsplit("#", 1)[-1]], [["msedgewebview2.exe", "VoiceFlow.exe"]]) == []
+assert p.live(9, ["5319275A.WhatsAppDesktop_cv1g1gvanyjgm"]) == []
+p.live(6)
+assert p.live(9, ["5319275A.WhatsAppDesktop_cv1g1gvanyjgm"], [["msedgewebview2.exe", "WhatsApp.Root.exe"]]) == [("start", "WhatsApp")]
+
+
 # ---------------------------------------------------------------- resampling and mixing
 for rate, channels in ((48000, 2), (44100, 2), (16000, 1), (48000, 1)):
     t = np.arange(rate * 2) / rate
@@ -265,6 +315,33 @@ c.do("toggle")
 assert wait_for(lambda: Backend.got, 15) and Backend.transcripts == []
 Backend.parts_ok = True
 assert wait_for(lambda: not c.busy)
+
+# Windows isn't sure the call is over and nobody answers: finished once it has been silent for a while
+c.ASK_FOR, c.SILENCE = 0.4, 0.6
+c.call_started("Slack")
+c.do("start")
+assert wait_for(lambda: c.recorder is not None)
+r = c.recorder
+type(r).silent_for = property(lambda self: getattr(self, "quiet", 0.0))
+c.call_quiet("Slack", sure=False)
+assert c.card()["title"] == "Has the call ended?"
+time.sleep(1.5)
+assert c.recorder is r                                # someone is still talking: it goes on
+r.quiet = 99
+assert wait_for(lambda: c.recorder is None)
+c.call_started("Slack")
+c.do("start")
+assert wait_for(lambda: c.recorder is not None)
+c.recorder.quiet = 99
+c.call_quiet("Slack", sure=False)
+c.do("dismiss")                                       # "Keep going"
+time.sleep(1.5)
+assert c.recorder is not None
+c.do("discard")
+assert wait_for(lambda: c.recorder is None)
+time.sleep(1)
+c._hide()
+c._offered.clear()
 
 # discarded: nothing more leaves this computer
 Backend.got, Backend.parts = [], []

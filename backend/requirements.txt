@@ -7,3 +7,5 @@ google-genai>=3.8,<4
 supabase>=2.34,<3
 fastmcp>=4.2,<5
 markdown-it-py>=3.0
+cryptography>=44
+tzdata>=2025.2   # Windows has no time-zone list of its own

@@ -1,8 +1,9 @@
-import { Bot, Copy, ExternalLink, Gauge, Keyboard, Laptop, LogOut, Plus, Trash2, Wand2 } from 'lucide-react'
+import { Bot, Check, Copy, ExternalLink, Gauge, Keyboard, KeyRound, Laptop, LogOut, Plus, Trash2, Wand2 } from 'lucide-react'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import GoogleKey from '../components/GoogleKey'
 import { Badge, Button, Card, Input, PageHeader, Select, Spinner, useToast } from '../components/ui'
 import { API_BASE, api, PROFILE_LABELS, type Profile, type ProfileRule } from '../lib/api'
-import { useAuth } from '../lib/auth'
+import { PASSCODE_KEY, useAuth } from '../lib/auth'
 import { copy, localDate } from '../lib/format'
 import { AUDIO_PRIVACY, HOTKEYS, openExternal, type DeviceSettings, type Speed } from '../lib/desktop'
 
@@ -20,7 +21,8 @@ interface Info {
 }
 
 export default function Settings() {
-  const { signOut } = useAuth()
+  const { signOut, me } = useAuth()
+  const friend = me?.role === 'friend'
   const [info, setInfo] = useState<Info | null>(null)
   useEffect(() => {
     api<Info>('/api/settings/info').then(setInfo).catch(() => {})
@@ -31,8 +33,9 @@ export default function Settings() {
       <PageHeader title="Settings" />
       <div className="space-y-5">
         {info?.desktop && <ThisDevice />}
+        {friend && <MyGoogleKey />}
         <AppStyles />
-        <Section icon={<Bot className="size-4" />} title="Instinct connection" desc="Two ways for Instinct to read your day. Use whichever Instinct supports.">
+        {!friend && <Section icon={<Bot className="size-4" />} title="Instinct connection" desc="Two ways for Instinct to read your day. Use whichever Instinct supports.">
           {!info ? (
             <Spinner />
           ) : !info.instinct_configured ? (
@@ -63,31 +66,11 @@ export default function Settings() {
               </p>
             </div>
           )}
-        </Section>
+        </Section>}
 
         {info && !info.desktop && (
           <Section icon={<Keyboard className="size-4" />} title="Desktop app" desc="Dictate into any app (WhatsApp, Outlook, VS Code…) with one key, on Mac and Windows.">
-            <ol className="list-decimal space-y-1.5 pl-5 text-sm text-stone-700">
-              <li>
-                Download VoiceFlow for your computer
-                {info.download_url ? (
-                  <>
-                    {' '}
-                    from{' '}
-                    <a className="text-accent-600 underline" href={info.download_url} target="_blank" rel="noreferrer">
-                      the downloads page
-                    </a>
-                  </>
-                ) : (
-                  ' (set DOWNLOAD_URL to show the link here)'
-                )}
-                , install it and open it.
-              </li>
-              <li>
-                When it asks, enter this web address: <code>{info.web_url || window.location.origin}</code>
-              </li>
-              <li>…and your access key (the APP_ACCESS_TOKEN you sign in with). That's it: everything stays in sync with this page.</li>
-            </ol>
+            <ConnectComputer />
           </Section>
         )}
 
@@ -135,6 +118,46 @@ function Section({ icon, title, desc, children }: { icon: ReactNode; title: stri
       </div>
       {children}
     </Card>
+  )
+}
+
+function ConnectComputer() {
+  const key = localStorage.getItem(PASSCODE_KEY)
+  if (!key)
+    return <p className="text-sm text-stone-600">Sign in with your invite link or access key (instead of by email) to see how to connect a computer.</p>
+  return (
+    <a className="text-sm font-medium text-accent-600 underline" href={`/join#${encodeURIComponent(key)}`} target="_blank" rel="noreferrer">
+      Download it and connect a computer
+    </a>
+  )
+}
+
+function MyGoogleKey() {
+  const { me, refresh } = useAuth()
+  const toast = useToast()
+  const [change, setChange] = useState(false)
+  const has = me?.has_gemini_key
+  return (
+    <Section icon={<KeyRound className="size-4" />} title="Your Google key" desc="Google turns your voice into text with your own free key. It’s kept encrypted.">
+      {has && !change ? (
+        <div className="flex items-center justify-between gap-3">
+          <span className="flex items-center gap-1.5 text-sm text-emerald-700">
+            <Check className="size-4" /> Connected
+          </span>
+          <Button size="sm" onClick={() => setChange(true)}>
+            Use a different key
+          </Button>
+        </div>
+      ) : (
+        <GoogleKey
+          onSaved={() => {
+            toast('Key saved')
+            setChange(false)
+            refresh()
+          }}
+        />
+      )}
+    </Section>
   )
 }
 

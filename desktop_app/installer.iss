@@ -22,6 +22,8 @@ WizardStyle=modern
 
 [Files]
 Source: "..\dist\VoiceFlow\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Shows VoiceFlow's window. Part of Windows 11; some Windows 10 computers don't have it yet.
+Source: "..\build\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall skipifsourcedoesntexist; Check: NeedsWebView2
 
 [Icons]
 Name: "{autoprograms}\VoiceFlow"; Filename: "{app}\VoiceFlow.exe"
@@ -31,7 +33,24 @@ Name: "{autodesktop}\VoiceFlow"; Filename: "{app}\VoiceFlow.exe"; Tasks: desktop
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Run]
+Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Adding a Windows component VoiceFlow needs..."; Flags: waituntilterminated skipifdoesntexist; Check: NeedsWebView2
 Filename: "{app}\VoiceFlow.exe"; Description: "Open VoiceFlow now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v VoiceFlow /f"; Flags: runhidden; RunOnceId: "RemoveAutostart"
+
+[Code]
+const
+  WebView2 = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function HasWebView2(Root: Integer): Boolean;
+var
+  Version: String;
+begin
+  Result := RegQueryStringValue(Root, WebView2, 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0');
+end;
+
+function NeedsWebView2: Boolean;
+begin
+  Result := not (HasWebView2(HKLM32) or HasWebView2(HKCU));
+end;

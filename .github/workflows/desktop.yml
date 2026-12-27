@@ -134,11 +134,7 @@ jobs:
       - name: Windows installer
         if: matrix.target == 'windows'
         shell: pwsh
-        run: |
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
-          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-          & $iscc "/DAppVersion=$env:VERSION" desktop_app\installer.iss
+        run: ./desktop_app/windows/make_installer.ps1 $env:VERSION
 
       - uses: actions/upload-artifact@v7
         with:
@@ -149,8 +145,43 @@ jobs:
             dist/VoiceFlow-Setup.exe
           if-no-files-found: error
 
-  release:
+  # Uses the finished installer on a clean Windows computer, like a friend would: nothing is released
+  # unless it installs, connects, dictates into Notepad, writes meeting notes and updates itself there.
+  try-windows:
     needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            desktop_app/requirements.txt
+      - run: python -m pip install -q -r desktop_app/requirements.txt pytest
+      - uses: actions/download-artifact@v8
+        with:
+          name: voiceflow-windows
+          path: dist
+      - name: Virtual microphone
+        shell: pwsh
+        run: |
+          git clone -q https://github.com/LABSN/sound-ci-helpers.git
+          git -C sound-ci-helpers checkout -q 19599c3a177e6420c061a473b5aa63d1bc73c925
+          ./sound-ci-helpers/windows/setup_sound.ps1
+      - name: Use it like a friend would
+        run: python desktop_app/windows/check_windows.py dist/VoiceFlow-Setup.exe
+        env:
+          PYTHONIOENCODING: utf-8
+
+  release:
+    needs: [build, try-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

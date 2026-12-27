@@ -7,8 +7,9 @@ One app that:
   * listens for your shortcut key anywhere, shows the floating pill and pastes the text,
   * lives in the menu bar / system tray, and can start at login.
 
-Setup is one screen: the website's address + your access key. The app downloads the
-rest of its configuration from the website, so there are no files to edit.
+Setup is one screen: paste your invite link. The app gets the rest of its configuration from
+the website, so there are no files to edit. A friend's computer never receives any database
+keys: it saves and reads their notes through the website (backend/app/remote.py).
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import json
 import logging
 import os
 import platform
+import re
 import socket
 import ssl
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -151,7 +154,8 @@ class Store:
     @property
     def paired(self) -> bool:
         c = self.data.get("cloud") or {}
-        return bool(c.get("app_access_token") and c.get("supabase_url") and c.get("gemini_api_key"))
+        return bool(c.get("app_access_token") and c.get("gemini_api_key")
+                    and (c.get("supabase_url") or (c.get("friend") and c.get("web_url"))))
 
     def save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
@@ -161,25 +165,46 @@ class Store:
             os.chmod(self.path, 0o600)  # holds your keys: readable by you only
 
 
-def fetch_device_config(web_url: str, key: str) -> dict:
-    web_url = web_url.strip().rstrip("/")
-    if not web_url.startswith(("http://", "https://")):
-        web_url = "https://" + web_url
-    req = urllib.request.Request(f"{web_url}/api/device-config", headers={"Authorization": f"Bearer {key.strip()}"})
+INVITE = re.compile(r"(https?://[^\s/#]+)/join#([\w.\-~%]+)")
+
+
+def find_invite(text: str) -> tuple[str, str] | None:
+    """(website, key) from an invite link, also when the whole message around it was copied."""
+    m = INVITE.search(text or "")
+    return (m[1], urllib.parse.unquote(m[2])) if m else None
+
+
+def ask_website(web_url: str, key: str, path: str, body: dict | None = None) -> dict:
+    headers = {"Authorization": f"Bearer {key}", "X-VoiceFlow": f"{PLATFORM}/{VERSION}", "Content-Type": "application/json"}
+    req = urllib.request.Request(web_url + path, headers=headers, method="GET" if body is None else "PUT",
+                                 data=None if body is None else json.dumps(body).encode())
     try:
         with urllib.request.urlopen(req, timeout=90, context=SSL_CONTEXT) as r:  # the site may be waking up
-            cfg = json.loads(r.read().decode())
+            return json.loads(r.read().decode())
     except urllib.error.HTTPError as err:
         if err.code == 401:
-            raise ValueError("That access key didn't work.") from err
+            raise ValueError("That link or key doesn't work any more. Ask for a new one.") from err
         if err.code == 404:
             raise ValueError("That address doesn't look like a VoiceFlow website (or it needs updating).") from err
-        raise ValueError(f"The website answered with an error ({err.code}).") from err
+        try:
+            detail = json.loads(err.read().decode())["detail"]
+        except Exception:  # noqa: BLE001
+            detail = f"The website answered with an error ({err.code})."
+        raise ValueError(str(detail)) from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         log.warning("Pairing with %s failed: %r", web_url, err)
         reason = getattr(err, "reason", err)
         raise ValueError(f"Couldn't reach {web_url}. Check the address and your internet connection. ({reason})") from err
-    if not cfg.get("supabase_url") or not cfg.get("gemini_api_key"):
+
+
+def fetch_device_config(web_url: str, key: str) -> dict:
+    web_url, key = web_url.strip().rstrip("/"), key.strip()
+    if not web_url.startswith(("http://", "https://")):
+        web_url = "https://" + web_url
+    cfg = ask_website(web_url, key, "/api/device-config")
+    if cfg.get("friend"):
+        cfg["app_access_token"] = key
+    elif not cfg.get("supabase_url") or not cfg.get("gemini_api_key"):
         raise ValueError("The website isn't fully set up yet (Supabase or Gemini keys are missing there).")
     cfg["web_url"] = web_url
     return cfg
@@ -207,8 +232,8 @@ def set_launch_at_login(enabled: bool) -> None:
             )
         elif IS_WIN:
             import winreg
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
-                                 0, winreg.KEY_SET_VALUE)
+            key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                     0, winreg.KEY_SET_VALUE)   # (missing on a brand-new Windows account)
             with key:
                 if enabled:
                     winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{sys.executable}" --background')
@@ -219,6 +244,25 @@ def set_launch_at_login(enabled: bool) -> None:
                         pass
     except Exception as err:  # noqa: BLE001
         log.warning("Could not change launch-at-login: %s", err)
+
+
+def window_place() -> dict:
+    """As large as we like it, but on Windows never larger than the screen (small laptops), and centred."""
+    width, height, spot = 1180, 820, {}
+    if IS_WIN:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            area = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)   # the screen without the taskbar
+            scale = ctypes.windll.user32.GetDpiForSystem() / 96
+            width = min(width, round((area.right - area.left) / scale) - 24)
+            height = min(height, round((area.bottom - area.top) / scale) - 24)
+            spot = {"x": round(((area.left + area.right) / scale - width) / 2),
+                    "y": round(((area.top + area.bottom) / scale - height) / 2)}
+        except Exception as err:  # noqa: BLE001
+            log.warning("Screen size unknown: %s", err)
+    return {"width": width, "height": height, "min_size": (420, min(560, height)), **spot}
 
 
 def mac_accessibility_ok(prompt: bool = False) -> bool | None:
@@ -312,6 +356,25 @@ class DesktopApp:
     def speed(self) -> list[dict]:
         return list(self.engine.speed) if self.engine else []
 
+    def report(self) -> dict:
+        """Sent along with feedback, so a problem can be found: never anything you said or wrote."""
+        problems = []
+        try:
+            for line in (data_dir() / "voiceflow.log").read_text(encoding="utf-8", errors="replace").splitlines()[-600:]:
+                if re.match(r"\S+ \S+ (WARNING|ERROR) ", line):
+                    line = re.sub(r"((?:token|key|apikey)=)[^&\s'\"]+|vf_[\w-]+", r"\1…", line)
+                    problems.append(line.replace(str(Path.home()), "~")[:240])
+        except OSError:
+            pass
+        d = self.store.data["device"]
+        return {"version": VERSION, "computer": platform.platform(), "shortcut": d["hotkey"],
+                "speed": [{k: x.get(k) for k in ("spoke", "total", "path", "live_problem")} for x in self.speed()[-5:]],
+                "problems": problems[-15:]}
+
+    def new_gemini_key(self, key: str) -> None:
+        self.store.data["cloud"]["gemini_api_key"] = key
+        self.store.save()
+
     def check_call_audio(self) -> dict:
         """Listen to the computer's sound for a moment. On a Mac this brings up the permission question."""
         if IS_MAC:
@@ -396,7 +459,10 @@ class DesktopApp:
     # -- embedded backend --------------------------------------------------------
     def start_backend(self) -> None:
         c = self.store.data["cloud"]
+        friend = {"REMOTE_URL": c.get("web_url", ""), "REMOTE_DEVICE": f"{PLATFORM}/{VERSION}",
+                  "HOST_NAME": c.get("host_name", "")} if c.get("friend") else {}
         env = {
+            **friend,
             "GEMINI_API_KEY": c.get("gemini_api_key", ""),
             "DICTATION_MODEL": c.get("dictation_model", ""), "MEETING_MODEL": c.get("meeting_model", ""),
             "SUPABASE_URL": c.get("supabase_url", ""), "SUPABASE_SERVICE_ROLE_KEY": c.get("supabase_service_role_key", ""),
@@ -417,7 +483,7 @@ class DesktopApp:
         config = uvicorn.Config(api, host="127.0.0.1", port=PORT, log_level="warning", lifespan="on")
         self.server = uvicorn.Server(config)
         threading.Thread(target=self.server.run, daemon=True, name="backend").start()
-        for _ in range(150):  # wait up to ~15 s for it to answer
+        for _ in range(900):  # usually 2–3 s, but the first start can be slow while antivirus checks the app
             if self._ping():
                 return
             time.sleep(0.1)
@@ -528,7 +594,7 @@ class DesktopApp:
         if self.store.paired:
             self.boot()
 
-    def boot(self) -> None:
+    def boot(self, first_time: bool = False) -> None:
         try:
             self.start_backend()
         except Exception as err:  # noqa: BLE001
@@ -543,7 +609,10 @@ class DesktopApp:
             self.make_notes()
         except Exception:  # noqa: BLE001 — dictation must work even if this doesn't
             log.exception("Meeting notes unavailable")
-        self.window.load_url(self.dashboard_url())
+        if first_time:
+            self.open_page("/welcome")
+        else:
+            self.window.load_url(self.dashboard_url())
         self._refresh_tray()
 
     def _meeting_in_progress(self) -> bool:
@@ -568,7 +637,7 @@ class DesktopApp:
                 continue
             quiet_since = quiet_since or time.monotonic()
             if time.monotonic() - quiet_since >= 120:
-                self.updater.install(self.quit)
+                self.updater.install(self.quit, quietly=True)
                 return
 
     def run(self) -> None:
@@ -594,14 +663,15 @@ class DesktopApp:
             APP_NAME,
             html=LOADING_HTML if self.store.paired else SETUP_HTML,
             js_api=api,
-            width=1180, height=820, min_size=(420, 560),
+            **window_place(),
             hidden=BACKGROUND and self.store.paired,
             background_color="#FAFAF9",
         )
         self.window.events.closing += self._on_closing
         icon = resource_dir() / "desktop_app" / "assets" / "icon.png"
+        # On Windows the window takes the program's own icon; given a .png there, it crashes instead of opening.
         webview.start(self.after_start, private_mode=False, storage_path=str(data_dir() / "webview"),
-                      icon=str(icon) if icon.exists() else None)
+                      icon=str(icon) if icon.exists() and not IS_WIN else None)
 
 
 class SetupApi:
@@ -609,15 +679,47 @@ class SetupApi:
 
     def __init__(self, app: DesktopApp):
         self._app = app
+        self._cfg: dict = {}
 
-    def pair(self, web_url: str, key: str) -> dict:
+    def copied_link(self) -> str:
+        """If you've just copied your invite link, it's filled in for you."""
         try:
+            from listener import clipboard_get
+            m = INVITE.search(clipboard_get() or "")
+            return m[0] if m else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def open(self, url: str) -> None:
+        self._app.open_external(url)
+
+    def pair(self, web_url: str, key: str = "") -> dict:
+        try:
+            if not key:
+                invite = find_invite(web_url)
+                if not invite:
+                    raise ValueError("That isn't an invite link. It looks like https://…/join#vf_…")
+                web_url, key = invite
             cfg = fetch_device_config(web_url, key)
         except ValueError as err:
             return {"ok": False, "error": str(err)}
-        self._app.store.data["cloud"] = cfg
+        self._cfg = cfg
+        if not cfg.get("gemini_api_key"):
+            return {"ok": True, "need_key": True, "name": cfg.get("owner_name", "")}
+        return self._finish()
+
+    def save_key(self, gemini_key: str) -> dict:
+        try:
+            ask_website(self._cfg["web_url"], self._cfg["app_access_token"], "/api/me/gemini-key", {"key": gemini_key.strip()})
+        except ValueError as err:
+            return {"ok": False, "error": str(err)}
+        self._cfg["gemini_api_key"] = gemini_key.strip()
+        return self._finish()
+
+    def _finish(self) -> dict:
+        self._app.store.data["cloud"] = self._cfg
         self._app.store.save()
-        threading.Thread(target=self._app.boot, daemon=True).start()
+        threading.Thread(target=self._app.boot, kwargs={"first_time": True}, daemon=True).start()
         return {"ok": True}
 
 
@@ -650,6 +752,7 @@ input{width:100%;height:42px;border:1px solid #e7e5e4;border-radius:10px;padding
 input:focus{border-color:#7c5cff;box-shadow:0 0 0 3px #ede9fe}button{margin-top:22px;width:100%;height:44px;border:0;
 border-radius:10px;background:#1c1917;color:#fff;font:600 15px inherit;cursor:pointer}button:disabled{opacity:.5}
 .err{color:#dc2626;font-size:13px;margin-top:12px;min-height:1em}.hint{font-size:12px;color:#a8a29e;margin-top:14px}
+ol{padding-left:20px;margin:0;font-size:14px;color:#44403c}li{margin:4px 0}a{color:#6d4aff}
 .logo{width:44px;height:44px}.spin{width:28px;height:28px;border:3px solid #e7e5e4;border-top-color:#1c1917;
 border-radius:50%;animation:s 0.8s linear infinite;margin:auto}@keyframes s{to{transform:rotate(360deg)}}
 </style>"""
@@ -658,19 +761,35 @@ _LOGO = ('<svg class="logo" viewBox="0 0 32 32"><rect width="32" height="32" rx=
          '<rect x="17" y="6" width="3" height="20" rx="1.5"/><rect x="22" y="11" width="3" height="10" rx="1.5"/></g></svg>')
 
 SETUP_HTML = f"""<!doctype html><html><head><meta charset="utf-8">{_STYLE}</head><body>
-<form class="card" id="f">{_LOGO}<h1>Welcome to VoiceFlow</h1>
-<p>Connect this computer to your VoiceFlow website. Everything stays in sync between the two.</p>
-<label>Website address</label><input id="u" placeholder="your-voiceflow.vercel.app" autocomplete="off" required>
-<label>Access key</label><input id="k" type="password" placeholder="Your APP_ACCESS_TOKEN" required>
+<form class="card" id="f">{_LOGO}
+<div id="s1"><h1>Welcome to VoiceFlow</h1><p>Paste your invite link to connect this computer.</p>
+<div id="link"><label>Invite link</label><input id="l" placeholder="https://…/join#…" autocomplete="off" spellcheck="false"></div>
+<div id="manual" hidden><label>Website address</label><input id="u" placeholder="your-voiceflow.vercel.app" autocomplete="off">
+<label>Access key</label><input id="k" type="password" placeholder="Your APP_ACCESS_TOKEN"></div></div>
+<div id="s2" hidden><h1 id="hi">One more step</h1><p>VoiceFlow uses Google to turn your voice into text. You need your own key. It’s free and takes a minute.</p>
+<ol><li><a href="#" id="g">Open Google AI Studio</a> and sign in with your Google account.</li><li>Click <b>Create API key</b>, then copy it.</li><li>Paste it here.</li></ol>
+<label>Google key</label><input id="gk" type="password" autocomplete="off"></div>
 <button id="b">Connect</button><div class="err" id="e"></div>
-<div class="hint">Your keys are stored only on this computer.</div></form>
+<div class="hint"><a href="#" id="t">Use a web address and access key instead</a></div></form>
 <script>
-document.getElementById('f').onsubmit = async (ev) => {{
-  ev.preventDefault(); const b = document.getElementById('b'), e = document.getElementById('e');
-  b.disabled = true; b.textContent = 'Connecting… (the website may take a moment to wake up)'; e.textContent = '';
-  const r = await window.pywebview.api.pair(document.getElementById('u').value, document.getElementById('k').value);
-  if (r.ok) {{ document.body.innerHTML = '<div class="spin"></div>'; }}
-  else {{ e.textContent = r.error; b.disabled = false; b.textContent = 'Connect'; }}
+const $ = (id) => document.getElementById(id); let step = 1, manual = false;
+const show = (id, on) => {{ $(id).hidden = !on; }};
+async function fill() {{
+  if (step === 1 && !manual && !$('l').value) {{ const x = await window.pywebview.api.copied_link(); if (x && !$('l').value) $('l').value = x; }}
+}}
+window.addEventListener('pywebviewready', () => {{ $('l').focus(); fill(); }}); window.addEventListener('focus', () => window.pywebview && fill());
+$('t').onclick = (ev) => {{ ev.preventDefault(); manual = !manual; show('link', !manual); show('manual', manual);
+  $('t').textContent = manual ? 'Use an invite link instead' : 'Use a web address and access key instead'; }};
+$('g').onclick = (ev) => {{ ev.preventDefault(); window.pywebview.api.open('https://aistudio.google.com/apikey'); }};
+$('f').onsubmit = async (ev) => {{
+  ev.preventDefault(); const b = $('b'), e = $('e'), api = window.pywebview.api;
+  b.disabled = true; b.textContent = step === 1 ? 'Connecting… this can take a few seconds' : 'Checking the key…'; e.textContent = '';
+  let r; try {{ r = step === 2 ? await api.save_key($('gk').value) : manual ? await api.pair($('u').value, $('k').value) : await api.pair($('l').value); }}
+  catch (err) {{ r = {{ ok: false, error: String(err) }}; }}
+  if (r.ok && r.need_key) {{ step = 2; show('s1', false); show('s2', true); show('t', false); if (r.name) $('hi').textContent = 'Hi ' + r.name + ', one more step'; $('gk').focus(); }}
+  else if (r.ok) {{ document.body.innerHTML = '<div class="spin"></div>'; return; }}
+  else e.textContent = r.error;
+  b.disabled = false; b.textContent = step === 1 ? 'Connect' : 'Finish';
 }};
 </script></body></html>"""
 
@@ -697,13 +816,20 @@ def selftest() -> int:
         pass  # the server answered, so the secure connection itself worked
     except Exception as err:  # noqa: BLE001
         problems.append(f"https: {err}")
+    try:  # Windows has no time-zone list of its own: without ours, nothing works there
+        from zoneinfo import ZoneInfo
+        for zone in ("Asia/Kolkata", "America/Los_Angeles"):
+            ZoneInfo(zone)
+    except Exception as err:  # noqa: BLE001
+        problems.append(f"time zones: {err}")
     if IS_MAC and getattr(sys, "frozen", False) and not (resource_dir() / "vf-sysaudio").exists():
         problems.append("the call-audio helper (vf-sysaudio) is missing")
     if IS_WIN:
-        try:
-            __import__("pyaudiowpatch")
-        except Exception as err:  # noqa: BLE001
-            problems.append(f"pyaudiowpatch: {err}")
+        for mod in ("pyaudiowpatch", "pycaw.pycaw"):
+            try:
+                __import__(mod)
+            except Exception as err:  # noqa: BLE001
+                problems.append(f"{mod}: {err}")
     web = resource_dir() / ("web" if getattr(sys, "frozen", False) else "frontend/dist") / "index.html"
     if not web.exists():
         problems.append(f"dashboard missing at {web}")

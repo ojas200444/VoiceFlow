@@ -143,7 +143,7 @@ def active_window() -> tuple[str | None, str | None]:
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             exe = psutil.Process(pid.value).name().rsplit(".", 1)[0]
-            return FRIENDLY.get(exe.lower(), exe), buf.value or None
+            return FRIENDLY.get(exe.lower(), exe.title() if exe.islower() else exe), buf.value or None
     except Exception as err:  # noqa: BLE001
         log.debug("active window lookup failed: %s", err)
     return None, None

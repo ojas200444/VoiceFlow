@@ -63,7 +63,7 @@ From the repo's **Releases → Latest**:
   The first time, macOS says it can't verify the app (it isn't signed with a paid Apple developer account): go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
 - **Windows:** run `VoiceFlow-Setup.exe`. If SmartScreen warns, click **More info → Run anyway**.
 
-When it opens, enter your **website address** and **access key**. That's the whole setup.
+When it opens, paste your **invite link**, or choose “Use a web address and access key instead”. That's the whole setup.
 Then allow what it asks for: **Microphone**, and on Mac **Accessibility** + **Input Monitoring** for **VoiceFlow** (System Settings → Privacy & Security). Quit and reopen VoiceFlow after granting them.
 
 **Using it:** tap **Control** (Mac) / **Right Ctrl** (Windows), speak, tap again and the text is pasted where your cursor is. Esc cancels.
@@ -72,6 +72,15 @@ Change the key, tap/hold, the pill, sounds and open-at-login in the app under **
 **Updates are automatic.** Every push to `main` publishes a new version plus `latest.json`. Installed apps check it shortly after starting and every 4 hours, download the new version in the background, verify its checksum, and install it when you're not using VoiceFlow (at the next start, or after the window has been hidden for 2 minutes with no dictation). It reopens by itself in a few seconds. Settings → This computer shows the version and has **Check now** / **Restart now**.
 
 To keep macOS permissions across updates, add the two signing secrets `MACOS_CERT_P12` and `MACOS_CERT_PASSWORD` to the repo (Settings → Secrets and variables → Actions). Without them, builds use a throwaway signature and macOS asks for Accessibility / Input Monitoring again after each update.
+
+### Let friends try it
+Everyone gets their own private notes, on the same website and app.
+
+1. In VoiceFlow (app or website) open **Friends**. The first time, it asks you to run [`supabase/friends.sql`](supabase/friends.sql) once in Supabase.
+2. Type a name, **Create invite**, send the link.
+3. The link takes your friend through the rest: a free Google key of their own, the download, and connecting the app.
+
+What a friend can reach: only their own rows. Their app has no database keys; it saves and reads through the website (`/api/repo`), which limits every query to the person behind the invite key (`backend/app/db.py`, tested against a real Postgres in `backend/tests/test_database.py`). Invite keys are stored as hashes and friends' Google keys encrypted. You see how much each friend uses it and the feedback they send, never their notes in the app, but as the owner of the database you could technically open them.
 
 ### 6. Connect Instinct
 Website → **Settings → Instinct connection** shows both links, ready to copy:

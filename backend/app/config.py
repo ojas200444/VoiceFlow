@@ -33,10 +33,15 @@ class Settings(BaseSettings):
     app_access_token: str = ""        # desktop app + passcode sign-in
     instinct_access_token: str = ""   # read access for Instinct (feed + MCP)
 
+    # --- A friend's computer (set by the desktop app) ---------------------------
+    remote_url: str = ""              # the website that keeps their notes; no database keys on this computer
+    remote_device: str = ""           # e.g. "windows/1.2.18"
+    host_name: str = ""               # who invited them
+
     # --- Misc ----------------------------------------------------------------
     timezone: str = "Asia/Kolkata"
     public_base_url: str = ""         # e.g. https://voiceflow.example.com (shown in Settings)
-    download_url: str = ""            # where to download the desktop app (GitHub Releases page)
+    download_url: str = "https://github.com/ojas200444/VoiceFlow/releases/latest"  # where to get the desktop app
     cors_origins: str = "http://localhost:5173"
     frontend_dist: str = "../frontend/dist"
     vercel: str = ""                  # set automatically by Vercel ("1")
