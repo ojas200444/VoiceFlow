@@ -27,7 +27,14 @@ jobs:
         run: |
           python desktop_app/test_notes.py
           python desktop_daemon/test_hotkey.py
+      - name: Reuse the package if only the check itself changed
+        id: made
+        uses: actions/cache@v5
+        with:
+          path: dist
+          key: win-${{ hashFiles('backend/app/**', 'desktop_app/*', 'desktop_app/assets/**', 'desktop_app/windows/make_installer.ps1', 'desktop_daemon/**', 'frontend/src/**', 'supabase/**') }}
       - name: Package
+        if: steps.made.outputs.cache-hit != 'true'
         shell: bash
         run: |
           (cd frontend && npm ci && npm run build) >/dev/null
@@ -35,6 +42,7 @@ jobs:
           pyinstaller desktop_app/voiceflow.spec --noconfirm --distpath dist --workpath build > pyi.log 2>&1 || (tail -50 pyi.log; exit 1)
           dist/VoiceFlow/VoiceFlow.exe --selftest
       - name: Installer
+        if: steps.made.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./desktop_app/windows/make_installer.ps1 1.2.0
       - name: Virtual microphone

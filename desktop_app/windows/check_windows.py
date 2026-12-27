@@ -207,7 +207,21 @@ def running():
 
 def start(*args):
     env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{GOOGLE}"}
-    subprocess.Popen([str(EXE), *args], env=env, cwd=EXE.parent)
+    return subprocess.Popen([str(EXE), *args], env=env, cwd=EXE.parent)
+
+
+def why_not(p):
+    print("  still running:", p.poll() is None, "exit code:", p.poll(), "| log file:", LOG.exists(), "| processes:", running())
+    print("  files:", len(list(EXE.parent.rglob("*"))), "| settings folder:", [f.name for f in DATA.glob("*")] if DATA.exists() else None)
+    for args in (["--selftest"], []):
+        try:
+            r = subprocess.run([str(EXE), *args], capture_output=True, text=True, timeout=60, cwd=EXE.parent)
+            print("  run", args, "->", r.returncode, r.stdout[-3000:], r.stderr[-3000:])
+        except subprocess.TimeoutExpired as err:
+            print("  run", args, "-> kept running", (err.stdout or b"")[-3000:], (err.stderr or b"")[-3000:])
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-WinEvent -FilterHashtable @{LogName='Application';Level=1,2} -MaxEvents 5 | "
+                        "Format-List TimeCreated,ProviderName,Message"], capture_output=True, text=True)
+    print(r.stdout[-4000:])
 
 
 def install():
@@ -221,12 +235,13 @@ def set_up(repo) -> str:
     key = link.split("#")[1]
     set_clipboard(f"Hi Vansh! Try VoiceFlow. Open this on your laptop:\n{link}")
     t0 = time.monotonic()
-    start()
-    h = wait_for(lambda: window("VoiceFlow"), 90)
+    p = start()
+    h = wait_for(lambda: window("VoiceFlow"), 60)
     result(bool(h), f"VoiceFlow opens its window ({time.monotonic() - t0:.0f} s)")
     if not h:
         picture("no_window")
-        return key
+        why_not(p)
+        raise SystemExit("VoiceFlow doesn't open")
     time.sleep(6)
     front(h)
     time.sleep(1)
@@ -441,7 +456,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception as err:  # noqa: BLE001
+    except (Exception, SystemExit) as err:  # noqa: BLE001
         import traceback
         traceback.print_exc()
         problems.append(repr(err))
