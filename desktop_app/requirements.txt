@@ -16,4 +16,6 @@ pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
 pyobjc-framework-ApplicationServices>=10.0; sys_platform == "darwin"
 psutil>=5.9; sys_platform == "win32"
 PyAudioWPatch>=0.2.12; sys_platform == "win32"
+pycaw>=20240210; sys_platform == "win32"
+comtypes>=1.4; sys_platform == "win32"
 pyinstaller>=6.11

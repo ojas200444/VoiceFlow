@@ -163,6 +163,7 @@ class Track:
         self.level = 0.0
         self.heard = False      # anything other than digital silence, ever
         self.last = 0.0         # when audio last arrived
+        self.last_sound = time.monotonic()   # when it was last more than background noise
 
     def add(self, x: np.ndarray) -> None:
         if not x.size:
@@ -174,6 +175,8 @@ class Track:
             self.level = min(1.0, (peak / 12000) ** 0.7)
             self.heard = self.heard or peak > 40
             self.last = time.monotonic()
+            if peak > 900:
+                self.last_sound = self.last
 
     def take(self, n: int) -> np.ndarray:
         with self.lock:
@@ -342,6 +345,11 @@ class CallRecorder:
         """Nothing from the other side yet, long enough that something is probably wrong."""
         return self.system is None or (not self.call.heard and self.elapsed > 40)
 
+    @property
+    def silent_for(self) -> float:
+        """Seconds since anyone on either side made a sound."""
+        return time.monotonic() - max(self.mic.last_sound, self.call.last_sound)
+
     def mark(self, note: str = "") -> None:
         self.meta["bookmarks"].append({"t": round(self.elapsed, 1), "note": note})
         self._save_meta()
@@ -446,6 +454,8 @@ def forget(path: Path) -> None:
 
 # ------------------------------------------------------------------- the card
 class NotesController:
+    ASK_FOR = 120        # "has the call ended?" waits this long for an answer
+    SILENCE = 60         # no answer, and nobody made a sound for this long: yes, it has
     OFFER_FOR = 40       # the "take notes?" card goes away by itself after this many seconds
     LONGEST = 4 * 3600
 
@@ -463,6 +473,7 @@ class NotesController:
         self.last_meeting: str | None = None
         self.problem = ""
         self._auto = False                   # recording a call: finish by itself when the call ends
+        self._keep_going = False             # "has the call ended?" was answered with no
         self._card: dict | None = None
         self._until = 0.0
         self._lock = threading.RLock()
@@ -536,9 +547,23 @@ class NotesController:
             self.changed()
         if self.recorder and self._auto:
             self._show({"title": "Has the call ended?", "sub": f"{clock(self.recorder.elapsed)} recorded", "icon": "rec",
-                        "buttons": [("stop", "Write notes", "primary"), ("dismiss", "Keep going", "plain")]}, 120)
+                        "buttons": [("stop", "Write notes", "primary"), ("dismiss", "Keep going", "plain")]}, self.ASK_FOR)
+            self._keep_going = False
+            if not sure:
+                threading.Thread(target=self._finish_if_silent, args=(self.recorder,), daemon=True).start()
         elif name in self._offered:
             self._offered[name] = time.monotonic()
+
+    def _finish_if_silent(self, r) -> None:
+        """Windows couldn't tell whether the call is over and nobody answered. Once it has been silent
+        for a while it is, so the notes get written instead of recording an empty room for hours."""
+        time.sleep(self.ASK_FOR)
+        while self.recorder is r and self._auto and self.call is None and not self._keep_going:
+            if r.silent_for >= self.SILENCE:
+                log.info("Silent since the call: finishing the notes")
+                self.do("stop")
+                return
+            time.sleep(min(5.0, self.SILENCE))
 
     def call_ended(self, name: str) -> None:
         self.call = None
@@ -573,6 +598,7 @@ class NotesController:
             self._do_start()
 
     def _do_dismiss(self) -> None:
+        self._keep_going = True
         self._hide()
 
     def _do_start(self, **meta) -> None:

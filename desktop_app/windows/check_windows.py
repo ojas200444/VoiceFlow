@@ -285,7 +285,8 @@ def set_up(repo) -> str:
 
 def check_log():
     for bad in ("Meeting notes unavailable", "Floating indicator unavailable", "Menu-bar/tray icon unavailable", "Key handling failed",
-                "Call detection unavailable", "Call detection isn't available", "Traceback"):
+                "Call detection unavailable", "Call detection isn't available", "Can't tell which apps play sound", "Can't record the other people",
+                "Traceback"):
         result(bad not in log_text(), f"log is free of “{bad}”")
 
 
@@ -356,6 +357,15 @@ def state(key):
     return call(47821, "/api/device/notes", key)
 
 
+def loudest(key, seconds):
+    top, end = {"mic": 0.0, "others": 0.0}, time.monotonic() + seconds
+    while time.monotonic() < end:
+        s = state(key)
+        top = {k: max(v, round(s[k], 2)) for k, v in top.items()}
+        time.sleep(0.1)
+    return top
+
+
 def check_meeting(key, mic, speech):
     if not mic:
         return
@@ -365,11 +375,10 @@ def check_meeting(key, mic, speech):
     tap(Key.alt_l, "m")
     got = wait_for(lambda: state(key)["state"] == "recording", 10)
     result(bool(got), "Alt + M starts recording a meeting")
-    say(speech)
+    threading.Thread(target=say, args=(speech,)).start()
+    heard = loudest(key, 6)
     picture("recording")
-    time.sleep(1)
-    print("  recording:", state(key))
-    say(speech)
+    result(heard["mic"] > 0.2, f"your voice is heard {heard}")
     tap(Key.alt_l, "m")
     t0 = time.monotonic()
     done = wait_for(lambda: next((m for m in call(SITE, "/api/activity", key)["meetings"] if m["status"] == "completed"), None), 90, 0.5)
@@ -398,7 +407,7 @@ def check_call(key, mic, speech):
     seen = wait_for(lambda: state(key)["call"], 15)
     if not seen:
         from calls import WindowsMicApps
-        print("  using the microphone:", WindowsMicApps()._in_use(), "| Zoom running:", p.poll() is None)
+        print("  using the microphone:", WindowsMicApps()._in_use(), "| playing:", WindowsMicApps().mixer.playing(), "| Zoom running:", p.poll() is None)
         r = subprocess.run(["reg", "query", "HKCU\\" + WindowsMicApps.KEY, "/s"], capture_output=True, text=True)
         print(r.stdout[-2500:])
     if not result(seen == "Zoom", f"a call in another app is noticed ({seen})"):
@@ -407,14 +416,14 @@ def check_call(key, mic, speech):
     time.sleep(1.5)
     picture("call_card")
     call(47821, "/api/device/notes/start", key, {})
-    time.sleep(6)
-    s = state(key)
-    print("  on the call:", s)
-    result(s["state"] == "recording", "taking notes of it starts")
-    result(s["others"] > 0.05, "the other side of the call is heard", fatal=False)
+    heard = loudest(key, 8)
+    print("  on the call:", state(key))
+    result(state(key)["state"] == "recording", "taking notes of it starts")
+    result(heard["others"] > 0.2, f"the other side of the call is heard {heard}")
     p.wait()
+    over = time.monotonic()
     ended = wait_for(lambda: state(key)["state"] == "idle", 45, 0.5)
-    result(bool(ended), "hanging up finishes the recording by itself")
+    result(bool(ended), f"hanging up finishes the recording by itself ({time.monotonic() - over:.0f} s)")
     print("  after:", state(key))
 
 

@@ -24,7 +24,7 @@ for pkg in ("app", "uvicorn", "fastmcp", "mcp", "webview", "pystray", "supabase"
             "supabase_auth", "realtime", "google.genai", "markdown_it", "websockets", "tzdata"):
     hidden += collect_submodules(pkg, filter=lambda n: ".cli" not in n and ".tests" not in n, on_error="ignore")
 hidden += (["pynput.keyboard._darwin", "pynput.mouse._darwin", "ApplicationServices", "Quartz", "AppKit"] if IS_MAC
-           else ["pynput.keyboard._win32", "pynput.mouse._win32", "psutil", "pyaudiowpatch"])
+           else ["pynput.keyboard._win32", "pynput.mouse._win32", "psutil", "pyaudiowpatch", "comtypes", "comtypes.stream", "pycaw.pycaw"])
 
 a = Analysis(
     [str(ROOT / "desktop_app" / "voiceflow_app.py")],

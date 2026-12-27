@@ -825,10 +825,11 @@ def selftest() -> int:
     if IS_MAC and getattr(sys, "frozen", False) and not (resource_dir() / "vf-sysaudio").exists():
         problems.append("the call-audio helper (vf-sysaudio) is missing")
     if IS_WIN:
-        try:
-            __import__("pyaudiowpatch")
-        except Exception as err:  # noqa: BLE001
-            problems.append(f"pyaudiowpatch: {err}")
+        for mod in ("pyaudiowpatch", "pycaw.pycaw"):
+            try:
+                __import__(mod)
+            except Exception as err:  # noqa: BLE001
+                problems.append(f"{mod}: {err}")
     web = resource_dir() / ("web" if getattr(sys, "frozen", False) else "frontend/dist") / "index.html"
     if not web.exists():
         problems.append(f"dashboard missing at {web}")

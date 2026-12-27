@@ -5,7 +5,8 @@ common: the app is using your microphone (and, during a call, also playing sound
 systems will tell us which apps do that, without any permission and without hearing anything:
 
   * macOS 14.4+: Core Audio lists every app that uses audio, and whether it's recording/playing.
-  * Windows: the privacy settings record which app is using the microphone right now.
+  * Windows: the privacy settings record which app is using the microphone right now, and the
+    volume mixer knows which app is playing sound.
 
 `CallWatcher` turns that into "a call started" / "it ended". Recording a voice note, dictating or
 watching a video doesn't count: those only record or only play.
@@ -156,13 +157,53 @@ class MacAudioApps:
 
 
 # -------------------------------------------------------------------- Windows
-class WindowsMicApps:
-    """Which apps use the microphone right now, from Windows' own privacy record."""
-
-    KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+class WindowsMixer:
+    """Which programs are playing sound right now, as Windows' volume mixer sees it."""
 
     def __init__(self) -> None:
+        self._devices = None
+
+    def playing(self) -> list[list[str]]:
+        """For each one, its file name and those of the programs that started it: Teams and WhatsApp
+        play their calls through a helper called msedgewebview2.exe."""
+        import comtypes
+        import psutil
+        from pycaw.pycaw import AudioUtilities, IAudioSessionControl2, IAudioSessionManager2
+
+        if self._devices is None:
+            comtypes.CoInitialize()     # once in the thread that asks
+            self._devices = AudioUtilities.GetDeviceEnumerator()
+        pids: set[int] = set()
+        speakers = self._devices.EnumAudioEndpoints(0, 1)     # outputs that are switched on
+        for i in range(speakers.GetCount()):
+            manager = speakers.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
+            sessions = manager.QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+            for j in range(sessions.GetCount()):
+                one = sessions.GetSession(j).QueryInterface(IAudioSessionControl2)
+                if one.GetState() == 1 and one.GetProcessId():
+                    pids.add(one.GetProcessId())
+        out = []
+        for pid in pids:
+            try:
+                p = psutil.Process(pid)
+                out.append([p.name(), *(x.name() for x in p.parents()[:4])])
+            except psutil.Error:
+                pass
+        return out
+
+
+class WindowsMicApps:
+    """Which apps use the microphone right now, from Windows' own privacy record, and whether they play sound."""
+
+    KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+    REMEMBER = 600.0   # keep looking whether an app plays sound this long after it let go of the microphone
+
+    def __init__(self, mixer=None, clock: Callable[[], float] = time.monotonic) -> None:
         self.supported = True
+        self.mixer, self.clock = mixer or WindowsMixer(), clock
+        self._used: dict[str, tuple[str, str, float]] = {}   # name → (name, kind, microphone last in use)
+        self._played: set[str] = set()     # apps seen playing: for those, "no sound" really means no sound
+        self._mixer_problems = 0
 
     def _in_use(self) -> list[str]:
         import winreg
@@ -212,14 +253,43 @@ class WindowsMicApps:
         user32.EnumWindows(each, 0)
         return "\n".join(found)
 
+    @staticmethod
+    def _who(exe: str) -> tuple[str, str] | None:
+        # the web helper belongs to whichever app started it; it isn't the Edge browser
+        return None if exe.lower().startswith("msedgewebview2") else identify(exe, WIN_APPS)
+
+    def _playing(self) -> set[str]:
+        if self._mixer_problems >= 5:
+            return set()
+        try:
+            found = {who[0] for chain in self.mixer.playing() for exe in chain if (who := self._who(exe))}
+            self._mixer_problems = 0
+            return found
+        except Exception as err:  # noqa: BLE001 — then we only know about the microphone
+            self._mixer_problems += 1
+            log.info("Can't tell which apps play sound: %s", err)
+            return set()
+
     def __call__(self) -> list[Activity]:
-        merged: dict[str, Activity] = {}
-        for exe in self._in_use():
-            who = identify(exe, WIN_APPS)
-            if who:
-                hint = who[1] == "browser" and any(w in self._titles() for w in CALL_WORDS)
-                merged[who[0]] = Activity(who[0], who[1], True, None, hint)
-        return list(merged.values())
+        now = self.clock()
+        using = {who[0]: who for exe in self._in_use() if (who := self._who(exe))}
+        for name, kind in using.values():
+            self._used[name] = (name, kind, now)
+        for name in [n for n, (_, _, last) in self._used.items() if now - last > self.REMEMBER]:
+            del self._used[name]
+            self._played.discard(name)
+        if not self._used:
+            return []
+        playing = self._playing()
+        self._played |= playing & self._used.keys()
+        titles = self._titles() if any(kind == "browser" for _, kind in using.values()) else ""
+        out = []
+        for name, kind, _ in self._used.values():
+            sound = True if name in playing else False if name in self._played else None
+            if name in using or sound:
+                hint = kind == "browser" and any(w in titles for w in CALL_WORDS)
+                out.append(Activity(name, kind, name in using, sound, hint))
+        return out
 
 
 def audio_apps() -> Callable[[], list[Activity]] | None:
@@ -280,6 +350,8 @@ class CallWatcher:
         apps = {a.name: a for a in self.source()}
         if self.current:
             a = apps.get(self.current)
+            if a and a.output is not None:   # Windows: known from the first sound on
+                self._sure = True
             if a and a.input:
                 self._last_mic = self._last_any = now
                 self._lull = False
