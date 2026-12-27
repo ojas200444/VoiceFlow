@@ -650,8 +650,9 @@ class DesktopApp:
         )
         self.window.events.closing += self._on_closing
         icon = resource_dir() / "desktop_app" / "assets" / "icon.png"
+        # On Windows the window takes the program's own icon; given a .png there, it crashes instead of opening.
         webview.start(self.after_start, private_mode=False, storage_path=str(data_dir() / "webview"),
-                      icon=str(icon) if icon.exists() else None)
+                      icon=str(icon) if icon.exists() and not IS_WIN else None)
 
 
 class SetupApi:
