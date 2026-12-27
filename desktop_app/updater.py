@@ -95,8 +95,9 @@ class Updater:
             return p
         return None
 
-    def install(self, quit_app: Callable[[], None]) -> bool:
-        """Swap in the new version, relaunch, and quit this one. Returns False if it can't."""
+    def install(self, quit_app: Callable[[], None], quietly: bool = False) -> bool:
+        """Swap in the new version, relaunch, and quit this one. Returns False if it can't.
+        `quietly`: nobody asked for it just now, so (on Windows) come back in the tray, without a window."""
         path = self._pending()
         if not path:
             return False
@@ -107,7 +108,7 @@ class Updater:
             if IS_MAC:
                 self._install_mac(path)
             elif IS_WIN:
-                self._install_windows(path)
+                self._install_windows(path, quietly)
             else:
                 return False
         except Exception as err:  # noqa: BLE001
@@ -217,16 +218,16 @@ open "$T"
                          stdout=open(self.folder / "apply.log", "w"), stderr=subprocess.STDOUT)
 
     # windows: run the installer silently (same folder, no admin needed), then reopen.
-    def _install_windows(self, setup: Path) -> None:
+    def _install_windows(self, setup: Path, quietly: bool = False) -> None:
         exe = Path(sys.executable).resolve()
         script = self.folder / "apply.cmd"
         script.write_text(
-            "@echo off\r\n"
+            "@echo off\r\nchcp 65001 >nul\r\n"   # folder names in any language
             f":wait\r\ntasklist /FI \"PID eq {os.getpid()}\" | find \"{os.getpid()}\" >nul && "
-            "(timeout /t 1 /nobreak >nul & goto wait)\r\n"
+            "(ping -n 2 127.0.0.1 >nul & goto wait)\r\n"   # ("timeout" refuses to run without a console)
             f"\"{setup}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n"
             f"if %ERRORLEVEL%==0 del \"{self.folder / 'pending.json'}\"\r\n"
-            f"start \"\" \"{exe}\"\r\n"
+            f"start \"\" \"{exe}\"{' --background' if quietly else ''}\r\n", encoding="utf-8", newline=""
         )
         flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_PROCESS_GROUP | NO_WINDOW
         subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True)

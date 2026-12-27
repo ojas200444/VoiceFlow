@@ -59,11 +59,11 @@ export default function Login() {
           ) : (
             <form onSubmit={submit} className="space-y-4">
               <div>
-                <Label>{mode === 'email' ? 'Email' : 'Access key'}</Label>
+                <Label>{mode === 'email' ? 'Email' : 'Invite link or access key'}</Label>
                 <Input
                   autoFocus
                   type={mode === 'email' ? 'email' : 'password'}
-                  placeholder={mode === 'email' ? 'you@example.com' : 'APP_ACCESS_TOKEN from your .env'}
+                  placeholder={mode === 'email' ? 'you@example.com' : 'Paste it here'}
                   value={value}
                   onChange={(e) => setValue(e.target.value)}
                   required
@@ -84,7 +84,7 @@ export default function Login() {
                   }}
                 >
                   {mode === 'email' ? <KeyRound className="size-3.5" /> : <Mail className="size-3.5" />}
-                  {mode === 'email' ? 'Use an access key instead' : 'Use email instead'}
+                  {mode === 'email' ? 'Use an invite link or access key instead' : 'Use email instead'}
                 </button>
               )}
             </form>

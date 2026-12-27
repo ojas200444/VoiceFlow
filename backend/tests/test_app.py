@@ -83,6 +83,35 @@ class FakeRepo:
     async def delete_recording(self, path): self.files.pop(path, None)
     async def user_email_for_jwt(self, jwt): return None
 
+    # friends: each gets a little database of their own
+    def _friends(self): return self.__dict__.setdefault("friends", {})
+    def scoped(self, user_id): return self._friends()[user_id]["repo"]
+    async def friends_ready(self): return True
+    async def member_by_key(self, key_hash, device=None):
+        m = next((m for m in self._friends().values() if m["key_hash"] == key_hash), None)
+        if m:
+            m.update(device or {}, last_seen=datetime.now(timezone.utc).isoformat())
+        return m
+    async def add_member(self, name, key_hash):
+        mine = FakeRepo()
+        mine.feedback, mine.name = self.__dict__.setdefault("feedback", []), name
+        m = {"id": str(uuid.uuid4()), "name": name, "key_hash": key_hash, "repo": mine, "last_seen": None,
+             "platform": None, "app_version": None, "created_at": datetime.now(timezone.utc).isoformat()}
+        self._friends()[m["id"]] = m
+        return m
+    async def update_member(self, id, patch):
+        m = self._friends().get(id); m and m.update(patch); return m
+    async def delete_member(self, id): self._friends().pop(id, None)
+    async def list_members(self):
+        return [{k: m[k] for k in ("id", "name", "created_at", "last_seen", "platform", "app_version")} |
+                {"has_gemini_key": bool(m.get("gemini_key")), "dictations": len(m["repo"].t["dictations"]),
+                 "meetings": len(m["repo"].t["meetings"])} for m in self._friends().values()]
+    async def add_feedback(self, message, details=None):
+        self.feedback.insert(0, {"id": str(uuid.uuid4()), "message": message, "details": details or {}, "name": self.name,
+                                 "created_at": datetime.now(timezone.utc).isoformat()})
+    async def list_feedback(self): return self.__dict__.setdefault("feedback", [])
+    async def delete_feedback(self, id): self.feedback[:] = [f for f in self.feedback if f["id"] != id]
+
 
 def _norm(iso):
     return datetime.fromisoformat(iso).astimezone(timezone.utc).isoformat()

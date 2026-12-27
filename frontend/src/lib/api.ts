@@ -18,11 +18,12 @@ export class ApiError extends Error {
   }
 }
 
-type Opts = { method?: string; json?: unknown; form?: FormData; signal?: AbortSignal }
+/** `token`: ask as someone else than the signed-in person (invite links). */
+type Opts = { method?: string; json?: unknown; form?: FormData; signal?: AbortSignal; token?: string }
 
 export async function api<T = unknown>(path: string, opts: Opts = {}): Promise<T> {
   const headers: Record<string, string> = {}
-  const token = await getToken()
+  const token = opts.token ?? (await getToken())
   if (token) headers.Authorization = `Bearer ${token}`
   let body: BodyInit | undefined
   if (opts.json !== undefined) {
@@ -42,7 +43,7 @@ export async function api<T = unknown>(path: string, opts: Opts = {}): Promise<T
   } catch {
     throw new ApiError(0, "Can't reach the server. Check your connection and that the backend is running.")
   }
-  if (res.status === 401 && !path.startsWith('/api/public')) onUnauthorized()
+  if (res.status === 401 && !opts.token && !path.startsWith('/api/public')) onUnauthorized()
   if (!res.ok) {
     let msg = res.statusText || 'Something went wrong'
     try {

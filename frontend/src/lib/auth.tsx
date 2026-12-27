@@ -9,10 +9,20 @@ interface PublicConfig {
   passcode: boolean
 }
 
+export interface Me {
+  name: string
+  role: 'owner' | 'friend'
+  host: string
+  has_gemini_key: boolean
+  download: { windows: string; mac: string }
+}
+
 interface AuthState {
   ready: boolean
   signedIn: boolean
   name: string
+  me: Me | null
+  refresh: () => Promise<boolean>
   config: PublicConfig | null
   sendMagicLink: (email: string) => Promise<void>
   signInWithPasscode: (code: string) => Promise<void>
@@ -37,7 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [config, setConfig] = useState<PublicConfig | null>(null)
   const [ready, setReady] = useState(false)
   const [signedIn, setSignedIn] = useState(false)
-  const [name, setName] = useState('')
+  const [me, setMe] = useState<Me | null>(null)
   const supa = useRef<SupabaseClient | null>(null)
 
   const token = useCallback(async () => {
@@ -49,8 +59,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const verify = useCallback(async () => {
     try {
-      const me = await api<{ name: string }>('/api/me')
-      setName(me.name)
+      setMe(await api<Me>('/api/me'))
       setSignedIn(true)
       return true
     } catch {
@@ -92,7 +101,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       ready,
       signedIn,
-      name,
+      name: me?.name ?? '',
+      me,
+      refresh: verify,
       config,
       signOut,
       async sendMagicLink(email) {
@@ -104,14 +115,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (error) throw error
       },
       async signInWithPasscode(code) {
-        localStorage.setItem(PASSCODE_KEY, code.trim())
+        // an invite link works here too
+        const key = code.match(/\/join#(\S+)/)?.[1]
+        localStorage.setItem(PASSCODE_KEY, key ? decodeURIComponent(key) : code.trim())
         if (!(await verify())) {
           localStorage.removeItem(PASSCODE_KEY)
-          throw new Error("That access key didn't work.")
+          throw new Error("That key or link didn't work.")
         }
       },
     }),
-    [ready, signedIn, name, config, signOut, verify],
+    [ready, signedIn, me, config, signOut, verify],
   )
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>

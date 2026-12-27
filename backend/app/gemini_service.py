@@ -20,6 +20,21 @@ log = logging.getLogger("voiceflow.gemini")
 INLINE_LIMIT = 15 * 1024 * 1024  # bigger files go through the File API
 
 
+async def key_problem(api_key: str, model: str) -> str:
+    """"" when Google accepts the key, otherwise what to tell the person."""
+    try:
+        async with httpx.AsyncClient(timeout=20) as http:
+            r = await http.get(f"https://generativelanguage.googleapis.com/v1beta/models/{model}",
+                               headers={"x-goog-api-key": api_key})
+    except httpx.HTTPError:
+        return "Couldn't reach Google to check the key. Try again in a moment."
+    if r.status_code in (200, 404, 429):   # 404: only that model is unknown; 429: just busy
+        return ""
+    if r.status_code in (400, 401, 403):
+        return "Google doesn't accept that key. Copy the whole key from Google AI Studio and try again."
+    return f"Google couldn't check the key right now ({r.status_code}). Try again in a moment."
+
+
 class GeminiService:
     def __init__(self, api_key: str, dictation_model: str, meeting_model: str,
                  dictation_rpm: int = 10, meeting_rpm: int = 5, fallback_models: list[str] | None = None,

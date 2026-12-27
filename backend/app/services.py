@@ -63,15 +63,23 @@ class Services:
     def invalidate(self, key: str) -> None:
         self._cache.pop(key, None)
 
+    async def _for_dictation(self, key: str, loader) -> list[dict]:
+        """The dictionary and style lists make dictation better; it must not fail without them."""
+        try:
+            return await self._cached(key, loader)
+        except Exception as err:  # noqa: BLE001
+            log.warning("Dictating without the %s list: %s", key, err)
+            return []
+
     async def terms(self) -> list[dict]:
-        return await self._cached("terms", self.repo.list_terms)
+        return await self._for_dictation("terms", self.repo.list_terms)
 
     async def profile_rules(self) -> list[dict]:
-        return await self._cached("profiles", self.repo.list_profiles)
+        return await self._for_dictation("profiles", self.repo.list_profiles)
 
     def _require_gemini(self) -> GeminiService:
         if not self.gemini:
-            raise RuntimeError("GEMINI_API_KEY is not configured on the server")
+            raise RuntimeError("No Google (Gemini) key yet. Add one to start dictating.")
         return self.gemini
 
     # ---------------------------------------------------------------- dictation

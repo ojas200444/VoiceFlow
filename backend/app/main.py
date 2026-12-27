@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -16,11 +17,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from . import feed, mcp_server
-from .auth import require_instinct, require_owner
+from .auth import (
+    User, forget_members, lock, new_member_key, require_instinct, require_owner, require_user, require_user_fresh,
+)
 from .config import Settings, get_settings
-from .db import Repo, today
-from .gemini_service import GeminiService
+from .db import REMOTE_METHODS, Repo, today
+from .gemini_service import GeminiService, key_problem
 from .live import LiveService
+from .remote import RemoteRepo
 from .ratelimit import BUSY_MESSAGE, friendly_error
 from .services import Services
 
@@ -38,19 +42,28 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
     # Stateless MCP: any server instance can answer any request (needed on Vercel).
     mcp_http = mcp_server.mcp.http_app(path="/mcp", stateless_http=True)
 
+    def make_gemini(key: str) -> GeminiService:
+        return GeminiService(key, s.dictation_model, s.meeting_model, s.dictation_rpm, s.meeting_rpm,
+                             [m.strip() for m in s.meeting_fallback_models.split(",") if m.strip()],
+                             [m.strip() for m in s.live_model.split(",") if m.strip()])
+
+    def use_live(app: FastAPI, g: GeminiService | None) -> None:
+        ok = g is not None and s.live_dictation and not s.serverless and hasattr(g, "live_connect")
+        app.state.live = LiveService(g.live_connect if ok else None, list(getattr(g, "live_models", [])))
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         r, g = repo, gemini
-        if r is None and s.supabase_url and s.supabase_service_role_key:
+        if r is None and s.remote_url:   # a friend's computer: the website keeps the notes
+            r = RemoteRepo(s.remote_url, s.app_access_token, s.remote_device)
+        elif r is None and s.supabase_url and s.supabase_service_role_key:
             r = await Repo.connect(s.supabase_url, s.supabase_service_role_key)
         if g is None and s.gemini_api_key:
-            g = GeminiService(s.gemini_api_key, s.dictation_model, s.meeting_model, s.dictation_rpm, s.meeting_rpm,
-                              [m.strip() for m in s.meeting_fallback_models.split(",") if m.strip()],
-                              [m.strip() for m in s.live_model.split(",") if m.strip()])
+            g = make_gemini(s.gemini_api_key)
         app.state.repo = r
-        live_ok = g is not None and s.live_dictation and not s.serverless and hasattr(g, "live_connect")
-        app.state.live = LiveService(g.live_connect if live_ok else None, list(getattr(g, "live_models", [])))
+        use_live(app, g)
         app.state.svc = Services(r, g, s.timezone, s.owner_name) if r else None
+        app.state.members = {}
         if app.state.svc:
             mcp_server.bind(app.state.svc)
         else:
@@ -58,7 +71,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         resume = None
         if app.state.svc and not s.serverless:
             resume = asyncio.create_task(_resume_interrupted(app.state.svc))
-            if desktop is not None and live_ok:
+            if desktop is not None and app.state.live.available:
                 async def first_connection():  # so even the first dictation after opening the app is quick
                     try:
                         app.state.live.keep_ready(await app.state.svc.vocabulary())
@@ -73,18 +86,30 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         app.state.live.shutdown()
 
     app = FastAPI(title="VoiceFlow", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app.state.settings = s
     app.add_middleware(
         CORSMiddleware, allow_origins=s.cors_list, allow_credentials=True,
         allow_methods=["*"], allow_headers=["*"],
     )
 
     def svc(request: Request) -> Services:
-        sv = request.app.state.svc
+        """The services of whoever is asking. A friend's only reach their own notes, with their own Google key."""
+        sv, user = request.app.state.svc, request.state.user
         if sv is None:
             raise HTTPException(503, "Database not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.")
-        return sv
+        if user.is_owner:
+            return sv
+        known: dict[str, tuple[User, Services]] = request.app.state.members
+        hit = known.get(user.id)
+        if not hit or hit[0] != user:   # new here, or their name or key changed
+            if len(known) > 100:
+                known.clear()
+            g = make_gemini(user.gemini_key) if user.gemini_key else None
+            known[user.id] = hit = (user, Services(sv.repo.scoped(user.id), g, s.timezone, user.name))
+        return hit[1]
 
-    owner = [Depends(require_owner)]
+    anyone = [Depends(require_user)]     # the owner or a friend, each with their own notes
+    owner = [Depends(require_owner)]     # the owner only
 
     @app.exception_handler(RuntimeError)
     async def runtime_error(_: Request, err: RuntimeError):
@@ -133,12 +158,47 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             "passcode": bool(s.app_access_token),
         }
 
-    @app.get("/api/me", dependencies=owner)
-    async def me():
-        return {"ok": True, "name": s.owner_name, "timezone": s.timezone}
+    host = s.host_name or (s.owner_name if s.owner_name.lower() != "you" else "")
+    release = s.download_url.rstrip("/")
+
+    @app.get("/api/me")
+    async def me(request: Request, user: User = Depends(require_user_fresh)):
+        friend = not user.is_owner or bool(s.remote_url)
+        sv = request.app.state.svc
+        return {
+            "ok": True, "name": user.name, "timezone": s.timezone,
+            "role": "friend" if friend else "owner", "host": host if friend else "",
+            "has_gemini_key": bool(user.gemini_key) if not user.is_owner else bool(sv and sv.gemini),
+            "download": {"windows": f"{release}/download/VoiceFlow-Setup.exe", "mac": f"{release}/download/VoiceFlow-mac.dmg"},
+        }
+
+    @app.put("/api/me/gemini-key")
+    async def my_gemini_key(request: Request, body: dict = Body(...), user: User = Depends(require_user)):
+        """A friend's own free Google key. Checked with Google first, then kept encrypted."""
+        key = str(body.get("key") or "").strip()
+        if user.is_owner and not s.remote_url:
+            raise HTTPException(400, "Your key is set on the website (GEMINI_API_KEY)")
+        if not 20 <= len(key) <= 300 or re.search(r"\s", key):
+            raise HTTPException(400, "That doesn't look like a Google key. Copy the whole key and paste it here.")
+        problem = await key_problem(key, s.dictation_model)
+        if problem:
+            raise HTTPException(400, problem)
+        repo = request.app.state.repo
+        if s.remote_url:   # on the friend's computer: tell the website, then use it here straight away
+            await repo.save_gemini_key(key)
+            g, old = make_gemini(key), request.app.state.live
+            request.app.state.svc.gemini = g
+            use_live(request.app, g)
+            old.shutdown()
+            if desktop is not None:
+                desktop.new_gemini_key(key)
+        else:
+            await repo.update_member(user.id, {"gemini_key": lock(key, s.app_access_token)})
+            forget_members()
+        return {"ok": True}
 
     # --------------------------------------------------------------- dictation
-    @app.post("/api/warm", dependencies=owner)
+    @app.post("/api/warm", dependencies=anyone)
     async def warm(request: Request, background: BackgroundTasks):
         """Dictation just started: get the database lists and the Gemini connection ready while you talk."""
         sv = svc(request)
@@ -148,7 +208,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             background.add_task(sv.warm)
         return {"ok": True}
 
-    @app.post("/api/dictate", dependencies=owner)
+    @app.post("/api/dictate", dependencies=anyone)
     async def dictate(
         background: BackgroundTasks,
         request: Request,
@@ -183,16 +243,18 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
                 "formatting_profile": used, "duration_seconds": round(duration, 2) if duration else None,
                 "source": source}
 
-    @app.post("/api/live/start", dependencies=owner)
+    @app.post("/api/live/start", dependencies=anyone)
     async def live_start(request: Request):
         """Open a streaming dictation. {"id": null} means: not available here, use /api/dictate."""
         svc(request)
         live = request.app.state.live
+        if not request.state.user.is_owner:   # this connection runs on the owner's Google key
+            return {"id": None, "reason": "off"}
         if not live.available:
             return {"id": None, "reason": live.last_error or "off"}
         return {"id": live.start().id}
 
-    @app.post("/api/live/{sid}/audio", dependencies=owner)
+    @app.post("/api/live/{sid}/audio", dependencies=anyone)
     async def live_audio(sid: str, request: Request):
         d = request.app.state.live.get(sid)
         if not d:
@@ -200,7 +262,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         d.push(await request.body())
         return {"ok": True}
 
-    @app.post("/api/live/{sid}/finish", dependencies=owner)
+    @app.post("/api/live/{sid}/finish", dependencies=anyone)
     async def live_finish(sid: str, request: Request, background: BackgroundTasks, body: dict = Body(default={})):
         """Returns the finished text, or {"fallback": true} so the app sends the recording the usual way."""
         sv, live = svc(request), request.app.state.live
@@ -231,18 +293,18 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         except Exception:  # noqa: BLE001
             live.keep_ready()
 
-    @app.post("/api/live/{sid}/cancel", dependencies=owner)
+    @app.post("/api/live/{sid}/cancel", dependencies=anyone)
     async def live_cancel(sid: str, request: Request):
         d = request.app.state.live.pop(sid)
         if d:
             d.cancel()
         return {"ok": True}
 
-    @app.get("/api/dictations/recent", dependencies=owner)
+    @app.get("/api/dictations/recent", dependencies=anyone)
     async def recent_dictations(request: Request, limit: int = 20):
         return await svc(request).repo.recent_dictations(min(limit, 100))
 
-    @app.patch("/api/dictations/{id}", dependencies=owner)
+    @app.patch("/api/dictations/{id}", dependencies=anyone)
     async def patch_dictation(id: str, request: Request, body: dict = Body(...)):
         patch = _pick(body, {"cleaned_text", "tags", "app_context"})
         row = await svc(request).repo.update_dictation(id, patch)
@@ -250,22 +312,22 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             raise HTTPException(404, "Not found")
         return row
 
-    @app.delete("/api/dictations/{id}", dependencies=owner)
+    @app.delete("/api/dictations/{id}", dependencies=anyone)
     async def delete_dictation(id: str, request: Request):
         await svc(request).repo.delete_dictation(id)
         return {"ok": True}
 
     # ---------------------------------------------------------------- activity
-    @app.get("/api/activity", dependencies=owner)
+    @app.get("/api/activity", dependencies=anyone)
     async def activity(request: Request, date: str | None = None):
         sv = svc(request)
         return await sv.daily_data(_valid_date(date) or today(sv.tz), full_transcripts=False)
 
-    @app.get("/api/search", dependencies=owner)
+    @app.get("/api/search", dependencies=anyone)
     async def search(request: Request, q: str = Query(..., min_length=2), days: int = 30):
         return await svc(request).search(q, max(1, min(days, 3650)))
 
-    @app.get("/api/action-items", dependencies=owner)
+    @app.get("/api/action-items", dependencies=anyone)
     async def action_items(request: Request, days: int = 14):
         from datetime import datetime, timedelta
         from zoneinfo import ZoneInfo
@@ -277,7 +339,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
     # Recordings go straight from the browser to Supabase Storage (no upload-size limits
     # on our server, and it works on Vercel). /process then transcribes from there.
     # A file named <id>.keep.<ext> is kept afterwards; <id>.<ext> is deleted once done.
-    @app.post("/api/meetings/start", dependencies=owner)
+    @app.post("/api/meetings/start", dependencies=anyone)
     async def start_meeting(request: Request, body: dict = Body(...)):
         sv = svc(request)
         row = await sv.repo.insert_meeting(_meeting_row(body))
@@ -286,12 +348,12 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         row = await sv.repo.update_meeting(row["id"], {"audio_path": path}) or row
         return {"meeting": row, "upload_url": url}
 
-    @app.post("/api/meetings/{id}/process", dependencies=owner)
+    @app.post("/api/meetings/{id}/process", dependencies=anyone)
     async def process_meeting(id: str, request: Request):
         """Transcribe + write minutes. Takes up to a few minutes; the dashboard polls meanwhile."""
         return await _run_pipeline(svc(request), id, auto_retry=not s.serverless)
 
-    @app.post("/api/meetings/{id}/retry", dependencies=owner)
+    @app.post("/api/meetings/{id}/retry", dependencies=anyone)
     async def retry(id: str, request: Request, background: BackgroundTasks):
         sv = svc(request)
         m = await sv.repo.get_meeting(id)
@@ -309,7 +371,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
 
     # The desktop app transcribes a meeting in parts while it's still going on, so that only the
     # minutes are left to write when it ends.
-    @app.post("/api/meetings/part", dependencies=owner)
+    @app.post("/api/meetings/part", dependencies=anyone)
     async def transcribe_part(request: Request, audio: UploadFile = File(...), offset: float = Form(0),
                               before: str = Form(""), you: str = Form(""), attendees: str = Form("")):
         sv = svc(request)
@@ -318,7 +380,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
                                        sv.owner_name, await sv.terms())
         return {"text": text}
 
-    @app.post("/api/meetings/transcript", dependencies=owner)
+    @app.post("/api/meetings/transcript", dependencies=anyone)
     async def meeting_from_transcript(request: Request, background: BackgroundTasks, body: dict = Body(...)):
         """The transcript is already there: save it and write the minutes."""
         sv = svc(request)
@@ -331,7 +393,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         background.add_task(_run_pipeline, sv, row["id"], auto_retry=True)
         return row
 
-    @app.post("/api/meetings", dependencies=owner)
+    @app.post("/api/meetings", dependencies=anyone)
     async def create_meeting(
         background: BackgroundTasks,
         request: Request,
@@ -366,7 +428,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         background.add_task(_run_pipeline, sv, row["id"], auto_retry=True)
         return row
 
-    @app.get("/api/meetings/{id}", dependencies=owner)
+    @app.get("/api/meetings/{id}", dependencies=anyone)
     async def get_meeting(id: str, request: Request):
         m = await svc(request).repo.get_meeting(id)
         if not m:
@@ -378,7 +440,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         m["has_recording"] = ".keep." in path
         return m
 
-    @app.patch("/api/meetings/{id}", dependencies=owner)
+    @app.patch("/api/meetings/{id}", dependencies=anyone)
     async def patch_meeting(id: str, request: Request, body: dict = Body(...)):
         patch = _pick(body, {"title", "attendees", "diarized_transcript", "mom_markdown", "action_items", "tags"})
         m = await svc(request).repo.update_meeting(id, patch)
@@ -386,7 +448,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             raise HTTPException(404, "Meeting not found")
         return m
 
-    @app.delete("/api/meetings/{id}", dependencies=owner)
+    @app.delete("/api/meetings/{id}", dependencies=anyone)
     async def delete_meeting(id: str, request: Request):
         sv = svc(request)
         m = await sv.repo.get_meeting(id)
@@ -398,14 +460,14 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         await sv.repo.delete_meeting(id)
         return {"ok": True}
 
-    @app.post("/api/meetings/{id}/regenerate", dependencies=owner)
+    @app.post("/api/meetings/{id}/regenerate", dependencies=anyone)
     async def regenerate(id: str, request: Request, body: dict = Body(default={})):
         try:
             return await svc(request).build_mom(id, body.get("template"))
         except ValueError as err:
             raise HTTPException(400, str(err)) from err
 
-    @app.get("/api/meetings/{id}/audio", dependencies=owner)
+    @app.get("/api/meetings/{id}/audio", dependencies=anyone)
     async def meeting_audio(id: str, request: Request):
         sv = svc(request)
         m = await sv.repo.get_meeting(id)
@@ -413,7 +475,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             raise HTTPException(404, "No saved recording for this meeting")
         return {"url": await sv.repo.recording_url(m["audio_path"])}
 
-    @app.post("/api/ask", dependencies=owner)
+    @app.post("/api/ask", dependencies=anyone)
     async def ask(request: Request, body: dict = Body(...)):
         sv = svc(request)
         instruction = (body.get("instruction") or "").strip()
@@ -433,11 +495,11 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         return {"answer": await sv.gemini.ask(instruction, kind, content)}
 
     # -------------------------------------------------------------- dictionary
-    @app.get("/api/dictionary", dependencies=owner)
+    @app.get("/api/dictionary", dependencies=anyone)
     async def list_terms(request: Request):
         return await svc(request).repo.list_terms()
 
-    @app.post("/api/dictionary", dependencies=owner)
+    @app.post("/api/dictionary", dependencies=anyone)
     async def add_term(request: Request, body: dict = Body(...)):
         sv = svc(request)
         term = (body.get("term") or "").strip()
@@ -450,7 +512,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         sv.invalidate("terms")
         return row
 
-    @app.patch("/api/dictionary/{id}", dependencies=owner)
+    @app.patch("/api/dictionary/{id}", dependencies=anyone)
     async def edit_term(id: str, request: Request, body: dict = Body(...)):
         sv = svc(request)
         patch = _pick(body, {"term", "category", "notes", "phonetic_hints"})
@@ -460,7 +522,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         sv.invalidate("terms")
         return row
 
-    @app.delete("/api/dictionary/{id}", dependencies=owner)
+    @app.delete("/api/dictionary/{id}", dependencies=anyone)
     async def delete_term(id: str, request: Request):
         sv = svc(request)
         await sv.repo.delete_term(id)
@@ -468,11 +530,11 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         return {"ok": True}
 
     # --------------------------------------------------------------- templates
-    @app.get("/api/templates", dependencies=owner)
+    @app.get("/api/templates", dependencies=anyone)
     async def list_templates(request: Request):
         return await svc(request).repo.list_templates()
 
-    @app.put("/api/templates/{slug}", dependencies=owner)
+    @app.put("/api/templates/{slug}", dependencies=anyone)
     async def save_template(slug: str, request: Request, body: dict = Body(...)):
         slug = re.sub(r"[^a-z0-9_]+", "_", slug.lower()).strip("_")
         if not slug or not (body.get("name") or "").strip():
@@ -482,7 +544,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             "extra_sections": _str_list(body.get("extra_sections")),
         })
 
-    @app.delete("/api/templates/{slug}", dependencies=owner)
+    @app.delete("/api/templates/{slug}", dependencies=anyone)
     async def delete_template(slug: str, request: Request):
         if slug == "standard_mom":
             raise HTTPException(400, "The standard template can be edited but not deleted")
@@ -490,11 +552,11 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         return {"ok": True}
 
     # ---------------------------------------------------------------- profiles
-    @app.get("/api/profiles", dependencies=owner)
+    @app.get("/api/profiles", dependencies=anyone)
     async def list_profiles(request: Request):
         return await svc(request).repo.list_profiles()
 
-    @app.post("/api/profiles", dependencies=owner)
+    @app.post("/api/profiles", dependencies=anyone)
     async def add_profile(request: Request, body: dict = Body(...)):
         sv = svc(request)
         match, profile = (body.get("match") or "").strip(), body.get("profile")
@@ -504,7 +566,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         sv.invalidate("profiles")
         return row
 
-    @app.delete("/api/profiles/{id}", dependencies=owner)
+    @app.delete("/api/profiles/{id}", dependencies=anyone)
     async def delete_profile(id: str, request: Request):
         sv = svc(request)
         await sv.repo.delete_profile(id)
@@ -512,10 +574,13 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
         return {"ok": True}
 
     # ------------------------------------------------------- desktop app link
-    @app.get("/api/device-config", dependencies=owner)
-    async def device_config():
-        """Everything the desktop app needs to run its own copy of the backend.
-        Owner-only: lets you set up a laptop by typing just the web address and access key."""
+    @app.get("/api/device-config")
+    async def device_config(user: User = Depends(require_user_fresh)):
+        """What the desktop app needs to start. A friend gets no database keys and nothing of the owner's:
+        only their own Google key and the name on their notes."""
+        if not user.is_owner:
+            return {"friend": True, "owner_name": user.name, "host_name": host, "gemini_api_key": user.gemini_key,
+                    "dictation_model": s.dictation_model, "meeting_model": s.meeting_model, "timezone": s.timezone}
         return {
             "gemini_api_key": s.gemini_api_key, "dictation_model": s.dictation_model,
             "meeting_model": s.meeting_model, "supabase_url": s.supabase_url,
@@ -524,6 +589,81 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             "instinct_access_token": s.instinct_access_token, "timezone": s.timezone,
             "public_base_url": s.public_base_url,
         }
+
+    # --------------------------------------------------------------- friends
+    @app.post("/api/repo/{method}", dependencies=anyone)
+    async def repo_call(method: str, request: Request, body: dict = Body(...)):
+        """A friend's computer saving or reading their own notes."""
+        if request.state.user.is_owner:
+            raise HTTPException(403, "For friends' computers only")
+        if method not in REMOTE_METHODS:
+            raise HTTPException(404, "Unknown operation")
+        fn = getattr(svc(request).repo, method)
+        args, kwargs = body.get("args") or [], body.get("kwargs") or {}
+        try:
+            inspect.signature(fn).bind(*args, **kwargs)
+        except TypeError as err:
+            raise HTTPException(400, "Wrong details for that operation") from err
+        try:
+            return {"result": await fn(*args, **kwargs)}
+        except PermissionError as err:
+            raise HTTPException(404, "Not found") from err
+
+    @app.post("/api/feedback", dependencies=anyone)
+    async def send_feedback(request: Request, body: dict = Body(...)):
+        message = str(body.get("message") or "").strip()[:5000]
+        if not message:
+            raise HTTPException(400, "Write a few words first")
+        details = desktop.report() if desktop is not None else {"from": "website"}
+        await svc(request).repo.add_feedback(message, details)
+        return {"ok": True}
+
+    def admin(request: Request) -> Repo:
+        if s.remote_url:
+            raise HTTPException(403, "Only the owner can do that")
+        return svc(request).repo
+
+    def invite(request: Request, key: str) -> str:
+        return f"{(s.public_base_url or str(request.base_url)).rstrip('/')}/join#{key}"
+
+    @app.get("/api/friends", dependencies=owner)
+    async def friends(request: Request):
+        repo = admin(request)
+        if not await repo.friends_ready():
+            ref = re.match(r"https://([a-z0-9]+)\.supabase\.co", s.supabase_url)
+            return {"ready": False, "sql_editor": f"https://supabase.com/dashboard/project/{ref[1] if ref else '_'}/sql/new"}
+        members, notes = await asyncio.gather(repo.list_members(), repo.list_feedback())
+        return {"ready": True, "friends": members, "feedback": notes}
+
+    @app.post("/api/friends", dependencies=owner)
+    async def add_friend(request: Request, body: dict = Body(...)):
+        name = " ".join(str(body.get("name") or "").split())[:80]
+        if not name:
+            raise HTTPException(400, "What's your friend's name?")
+        key, hashed = new_member_key()
+        row = await admin(request).add_member(name, hashed)
+        return {"id": row["id"], "name": name, "link": invite(request, key)}
+
+    @app.post("/api/friends/{id}/link", dependencies=owner)
+    async def new_link(id: str, request: Request):
+        """A fresh invite link; the old one stops working."""
+        key, hashed = new_member_key()
+        row = await admin(request).update_member(id, {"key_hash": hashed})
+        if not row:
+            raise HTTPException(404, "Not found")
+        forget_members()
+        return {"id": id, "name": row["name"], "link": invite(request, key)}
+
+    @app.delete("/api/friends/{id}", dependencies=owner)
+    async def remove_friend(id: str, request: Request):
+        await admin(request).delete_member(id)
+        forget_members()
+        return {"ok": True}
+
+    @app.delete("/api/feedback/{id}", dependencies=owner)
+    async def remove_feedback(id: str, request: Request):
+        await admin(request).delete_feedback(id)
+        return {"ok": True}
 
     if desktop is not None:
         @app.get("/api/device/settings", dependencies=owner)
@@ -573,17 +713,22 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
             desktop.show_window()
             return {"ok": True}
 
-    @app.get("/api/settings/info", dependencies=owner)
+    @app.get("/api/settings/info", dependencies=anyone)
     async def settings_info(request: Request):
         sv = svc(request)
         base = (s.public_base_url or str(request.base_url)).rstrip("/")
-        return {
+        shared = {
             "desktop": desktop is not None,
             "web_url": s.public_base_url,
             "download_url": s.download_url,
             "models": {"dictation": s.dictation_model, "meetings": s.meeting_model},
             "usage": sv.gemini.usage.snapshot() if sv.gemini else None,
             "timezone": s.timezone,
+        }
+        if not request.state.user.is_owner or s.remote_url:
+            return {**shared, "instinct_configured": False}
+        return {
+            **shared,
             "feed_url": f"{base}/instinct-feed",
             "mcp_url": f"{base}/instinct/mcp",
             "instinct_token": s.instinct_access_token,
@@ -610,7 +755,7 @@ def create_app(repo: Repo | None = None, gemini: GeminiService | None = None,
 
     # ------------------------------------------------------------- MCP server
     app.mount("/instinct", mcp_server.token_guard(
-        mcp_http, lambda: [get_settings().instinct_access_token, get_settings().app_access_token]
+        mcp_http, lambda: [s.instinct_access_token, s.app_access_token]
     ))
 
     # ------------------------------------------------- built dashboard (SPA)

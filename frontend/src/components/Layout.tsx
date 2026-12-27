@@ -1,8 +1,9 @@
-import { BookA, CalendarDays, FileText, LogOut, Mic, Radio, Settings } from 'lucide-react'
+import { BookA, CalendarDays, FileText, LogOut, Mic, Radio, Settings, Users } from 'lucide-react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useAuth } from '../lib/auth'
 import { clock } from '../lib/format'
 import { useRecording } from '../lib/recording'
+import Feedback from './Feedback'
 import { cx } from './ui'
 
 const NAV = [
@@ -11,6 +12,7 @@ const NAV = [
   { to: '/record', label: 'Record meeting', short: 'Record', icon: Radio },
   { to: '/dictionary', label: 'Dictionary', icon: BookA },
   { to: '/templates', label: 'MOM templates', short: 'Templates', icon: FileText, desktopOnly: true },
+  { to: '/friends', label: 'Friends', icon: Users, desktopOnly: true, ownerOnly: true },
   { to: '/settings', label: 'Settings', icon: Settings },
 ]
 
@@ -47,7 +49,8 @@ function LivePill() {
 }
 
 export default function Layout() {
-  const { signOut, name } = useAuth()
+  const { signOut, name, me } = useAuth()
+  const nav = NAV.filter((n) => !n.ownerOnly || me?.role === 'owner')
   return (
     <div className="min-h-dvh md:flex">
       {/* Sidebar (desktop) */}
@@ -56,7 +59,7 @@ export default function Layout() {
           <Logo />
         </div>
         <nav className="mt-8 flex flex-col gap-0.5">
-          {NAV.map(({ to, label, icon: Icon, end }) => (
+          {nav.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
@@ -73,7 +76,10 @@ export default function Layout() {
             </NavLink>
           ))}
         </nav>
-        <div className="mt-auto flex items-center justify-between px-2.5 text-sm text-stone-500">
+        <div className="mt-auto px-1">
+          <Feedback />
+        </div>
+        <div className="mt-3 flex items-center justify-between px-2.5 text-sm text-stone-500">
           <span className="truncate">{name}</span>
           <button onClick={signOut} title="Sign out" className="rounded-md p-1.5 hover:bg-stone-200/60 hover:text-stone-800">
             <LogOut className="size-4" />
@@ -84,7 +90,10 @@ export default function Layout() {
       {/* Top bar (mobile) */}
       <header className="sticky top-0 z-20 flex items-center justify-between border-b border-stone-200/80 bg-stone-50/90 px-4 py-3 backdrop-blur md:hidden">
         <Logo />
-        <LivePill />
+        <div className="flex items-center gap-1">
+          <LivePill />
+          <Feedback compact />
+        </div>
       </header>
 
       <main className="min-w-0 flex-1 pb-24 md:pb-0">
@@ -92,13 +101,22 @@ export default function Layout() {
           <div className="mb-4 hidden justify-end md:flex">
             <LivePill />
           </div>
+          {me?.role === 'friend' && !me.has_gemini_key && (
+            <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              Add your free Google key in{' '}
+              <NavLink to="/settings" className="font-medium underline">
+                Settings
+              </NavLink>{' '}
+              to start dictating.
+            </div>
+          )}
           <Outlet />
         </div>
       </main>
 
       {/* Bottom nav (mobile) */}
       <nav className="fixed inset-x-0 bottom-0 z-20 flex border-t border-stone-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
-        {NAV.filter((n) => !n.desktopOnly).map(({ to, label, short, icon: Icon, end }) => (
+        {nav.filter((n) => !n.desktopOnly).map(({ to, label, short, icon: Icon, end }) => (
           <NavLink
             key={to}
             to={to}

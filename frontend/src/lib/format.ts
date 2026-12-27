@@ -38,6 +38,15 @@ export function prettyDate(day: string) {
   return new Date(day + 'T12:00:00').toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })
 }
 
+export function ago(iso: string) {
+  const min = Math.round((Date.now() - new Date(iso).getTime()) / 60_000)
+  if (min < 2) return 'just now'
+  if (min < 60) return `${min} min ago`
+  if (min < 24 * 60) return `${Math.round(min / 60)} h ago`
+  const days = Math.round(min / 1440)
+  return days === 1 ? 'yesterday' : `${days} days ago`
+}
+
 export async function copy(text: string) {
   try {
     await navigator.clipboard.writeText(text)

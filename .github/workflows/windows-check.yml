@@ -1,0 +1,48 @@
+# Try changes on a real Windows computer without releasing them: push to the branch "win-check".
+name: Windows check
+
+on:
+  push:
+    branches: [win-check]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            desktop_app/requirements.txt
+      - name: Install Python packages
+        run: python -m pip install -q -r desktop_app/requirements.txt pytest
+      - name: Tests
+        run: |
+          python desktop_app/test_notes.py
+          python desktop_daemon/test_hotkey.py
+      - name: Package
+        shell: bash
+        run: |
+          (cd frontend && npm ci && npm run build) >/dev/null
+          python desktop_app/assets/make_icons.py
+          pyinstaller desktop_app/voiceflow.spec --noconfirm --distpath dist --workpath build > pyi.log 2>&1 || (tail -50 pyi.log; exit 1)
+          dist/VoiceFlow/VoiceFlow.exe --selftest
+      - name: Installer
+        shell: pwsh
+        run: ./desktop_app/windows/make_installer.ps1 1.2.0
+      - name: Virtual microphone
+        shell: pwsh
+        run: |
+          git clone -q --depth 1 https://github.com/LABSN/sound-ci-helpers.git
+          ./sound-ci-helpers/windows/setup_sound.ps1
+      - name: Use it like a friend would
+        run: python desktop_app/windows/check_windows.py dist/VoiceFlow-Setup.exe
+        env:
+          PYTHONIOENCODING: utf-8
