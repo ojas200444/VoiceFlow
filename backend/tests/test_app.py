@@ -645,3 +645,13 @@ def test_live_state_is_visible(client):
         _t.sleep(0.2)
     st = client.app.state.live.state()
     assert st["ready"] and st["problem"] == ""
+
+
+def test_full_stop_only_after_sentences():
+    from app.services import without_extra_stop as f
+    for said, want in (("Invoice.", "Invoice"), ("Binge Labs.", "Binge Labs"), ("Please send the invoice today.", "Please send the invoice today."),
+                       ("3 p.m.", "3 p.m."), ("Wait...", "Wait..."), (".", "."), ("", ""), ("Really?", "Really?"),
+                       ("Yes. Send the invoice today.", "Yes. Send the invoice today."), ("- One\n- Two.", "- One\n- Two.")):
+        for profile in ("general", "formal_email", "technical"):
+            assert f(said, profile) == want, said
+    assert f("I will send the invoice today.", "messaging") == "I will send the invoice today"

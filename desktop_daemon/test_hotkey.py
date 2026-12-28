@@ -132,6 +132,20 @@ app9.rec.speech = None; L.Recorder.speech = staticmethod(lambda w, r: L.speech_s
 app9._process(wav(np.random.default_rng(0).normal(0, 25, 32000)), 2.0, Live()); assert pasted == [] and Live.cancelled == 1 and app9.state == "idle"
 t = np.arange(32000) / 16000; app9._process(wav(3000 * np.sin(2 * np.pi * 300 * t) * np.abs(np.sin(9 * t))), 2.0, Live()); assert pasted == ["hello"] and Live.said[0] > 0.5
 
+# 14b. What is pasted ends with a space (once), and your own clipboard comes back
+board = {"now": "mine"}; app10 = L.App(dict(cfg)); seen10 = []
+L.clipboard_get, L.clipboard_set = (lambda: board["now"]), (lambda t: board.update(now=t))
+import contextlib
+class Kb:
+    @contextlib.contextmanager
+    def pressed(self, _): yield
+    def press(self, _): seen10.append(board["now"])
+    def release(self, _): ...
+app10.kb = Kb()
+app10._insert("Hello there."); app10._insert("And again\n"); assert seen10 == ["Hello there. ", "And again\n"], seen10
+time.sleep(1); assert board["now"] == "mine", board
+app10.cfg["paste"] = False; app10._insert("Copied only"); assert board["now"] == "Copied only"
+
 # 15. A missed release must never leave the hotkey dead (it used to need a restart, or changing the key)
 def fresh(spec, really=None):
     a = L.App(dict(cfg, hotkey_mac=spec, hotkey_windows=spec, tap_to_toggle=True, live=False)); a.done = []

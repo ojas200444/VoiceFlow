@@ -19,6 +19,17 @@ log = logging.getLogger("voiceflow")
 CACHE_TTL = 60.0
 
 
+def without_extra_stop(text: str, profile: str) -> str:
+    """Google ends everything with a full stop, also a single word or name. Keep it for sentences only."""
+    if not text.endswith(".") or text.endswith("..") or "\n" in text or not re.search(r"\w", text):
+        return text
+    if re.search(r"\b\w\.\w\.$", text):   # 3 p.m., U.S.
+        return text
+    few_words = len(text.split()) <= 3
+    one_chat_sentence = profile == "messaging" and text.count(".") == 1
+    return text[:-1] if few_words or one_chat_sentence else text
+
+
 class Services:
     def __init__(self, repo: Repo, gemini: GeminiService | None, tz: str, owner_name: str):
         self.repo = repo
@@ -95,7 +106,7 @@ class Services:
         if not profile or profile == "auto":
             profile = await self.resolve_profile(app, window)
         text = await self._require_gemini().clean_dictation(audio, mime, profile, app, window, await self.terms())
-        return text, profile
+        return without_extra_stop(text, profile), profile
 
     # ------------------------------------------------------------ live dictation
     HEDGE_AFTER = 1.5   # live text not back this long after you stop → also send the recording
@@ -160,7 +171,7 @@ class Services:
                   "text": round(t1 - t0, 2), "tidy": round(time.monotonic() - t1, 2)}
         if live_error:
             timing["live_problem"] = live_error[:200]
-        return {"text": text, "profile": profile, "timing": timing}
+        return {"text": without_extra_stop(text, profile), "profile": profile, "timing": timing}
 
     async def finalize_text(self, text: str, profile: str, app: str | None, window: str | None) -> str:
         """Live text is already cleaned up. A second pass costs time, so it's only used where it's
@@ -175,8 +186,6 @@ class Services:
                     self.gemini.polish_text(text, profile, app, window, await self.terms()), 4.0 if hindi else 1.5)
             except Exception as err:  # noqa: BLE001 — the text is still good without it
                 log.warning("Polish step skipped: %s", err or type(err).__name__)
-        if profile == "messaging" and text.endswith(".") and text.count(".") == 1 and "\n" not in text:
-            text = text[:-1]  # chat messages: no full stop on a single sentence
         return text
 
     # ----------------------------------------------------------------- meetings

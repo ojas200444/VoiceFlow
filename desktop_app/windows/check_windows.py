@@ -350,7 +350,9 @@ def check_dictation(key, mic, speech, google):
     kb.release(Key.ctrl_r)
     wait_for(lambda: log_text().count("characters") > count, 40)
     time.sleep(1.5)
-    result(typed_text().count("Thursday") == 2, "holding the key works too, and pastes once")
+    got = typed_text()
+    result(got.count("Thursday") == 2, "holding the key works too, and pastes once")
+    result(got == f"{SAID} {SAID} ", f"two dictations in a row have a space between and after them ({got!r})")
 
 
 def check_stuck_keys(mic):

@@ -903,10 +903,13 @@ class App:
             previous, self._restore = self._restore.previous, None
         else:
             previous = clipboard_get() if self.cfg["restore_clipboard"] else None
-        clipboard_set(text)
         if not self.cfg["paste"]:
+            clipboard_set(text)
             self._notify("Copied — paste it where you need it")
             return
+        if not text[-1].isspace():
+            text += " "   # so the next dictation, or what you type, doesn't stick to this one
+        clipboard_set(text)
         deadline = time.monotonic() + 2
         while self.active and time.monotonic() < deadline:  # don't paste while the hotkey is still held
             time.sleep(0.01)
